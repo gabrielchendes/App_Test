@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { createPortal } from 'react-dom';
 import { User } from '@supabase/supabase-js';
 import { supabase, CommunityPost, PostComment } from '../lib/supabase';
-import { Send, User as UserIcon, Trash2, Loader2, Image as ImageIcon, X, Edit3, ShieldCheck, Check } from 'lucide-react';
+import { Send, User as UserIcon, Trash2, Loader2, Image as ImageIcon, X, Edit3, ShieldCheck, Check, RefreshCw } from 'lucide-react';
 import { GlowingSpinner } from './GlowingSpinner';
 import { toast } from '../lib/customToast';
 import { m, AnimatePresence } from 'motion/react';
@@ -21,6 +21,20 @@ const LOCALES_MAP: Record<string, any> = { ptBR, enUS, es };
 const formattedDateCache = new Map<string, string>();
 const POST_SELECT_COLUMNS =
   'id, user_id, user_email, user_name, user_avatar_url, content, image_url, likes_count, comments_count, created_at, reply_to_id, reply_to_content, reply_to_user_name';
+
+// Helper to generate realistic female portraits from randomuser.me (IDs 1-99)
+const getRandomWomanAvatar = (num?: number): string => {
+  const id = num !== undefined ? num : (Math.floor(Math.random() * 99) + 1);
+  return `https://randomuser.me/api/portraits/women/${id}.jpg`;
+};
+
+const generateRandomWomanAvatarsPool = (count = 8): string[] => {
+  const usedIds = new Set<number>();
+  while (usedIds.size < count) {
+    usedIds.add(Math.floor(Math.random() * 99) + 1);
+  }
+  return Array.from(usedIds).map((id) => getRandomWomanAvatar(id));
+};
 
 interface CommunityProps {
   user: User;
@@ -68,11 +82,16 @@ export default function Community({ user, isImportMode = false, isActive = true 
   const [editingComment, setEditingComment] = useState<{ id: string; postId: string; content: string } | null>(null);
   const [editCommentContent, setEditCommentContent] = useState('');
   const [adminMode] = useState(isImportMode);
+  const initialPersonaAvatarPool = useMemo(
+    () => (isImportMode ? generateRandomWomanAvatarsPool(8) : []),
+    [isImportMode]
+  );
+  const [personaAvatarOptions, setPersonaAvatarOptions] = useState<string[]>(initialPersonaAvatarPool);
   const [personaActive, setPersonaActive] = useState(false);
   const [manualAuthorName, setManualAuthorName] = useState('');
-  const [manualAvatarUrl] = useState('');
+  const [manualAvatarUrl, setManualAvatarUrl] = useState<string>(initialPersonaAvatarPool[0] || '');
   const [manualAvatarFile, setManualAvatarFile] = useState<File | null>(null);
-  const [manualAvatarPreview, setManualAvatarPreview] = useState<string | null>(null);
+  const [manualAvatarPreview, setManualAvatarPreview] = useState<string | null>(initialPersonaAvatarPool[0] || null);
   const [commentToDelete, setCommentToDelete] = useState<{ id: string; postId: string } | null>(null);
 
   const isAdmin = isImportMode || user.email?.toLowerCase() === settings?.admin_email?.toLowerCase();
@@ -573,12 +592,27 @@ export default function Community({ user, isImportMode = false, isActive = true 
     const file = e.target.files?.[0];
     if (file) {
       setManualAvatarFile(file);
+      setManualAvatarUrl('');
       const reader = new FileReader();
       reader.onloadend = () => {
         setManualAvatarPreview(reader.result as string);
       };
       reader.readAsDataURL(file);
     }
+  };
+
+  const handleSelectPersonaAvatar = (avUrl: string) => {
+    setManualAvatarFile(null);
+    setManualAvatarUrl(avUrl);
+    setManualAvatarPreview(avUrl);
+  };
+
+  const rerollPersonaAvatars = () => {
+    const nextPool = generateRandomWomanAvatarsPool(8);
+    setPersonaAvatarOptions(nextPool);
+    setManualAvatarFile(null);
+    setManualAvatarUrl(nextPool[0]);
+    setManualAvatarPreview(nextPool[0]);
   };
 
   const uploadManualAvatar = useCallback(async (): Promise<string> => {
@@ -758,7 +792,7 @@ export default function Community({ user, isImportMode = false, isActive = true 
     let finalAvatarUrl = manualAvatarUrl;
 
     const authorName = (adminMode && personaActive) ? manualAuthorName : (user.user_metadata?.full_name || user.email?.split('@')[0]);
-    const authorAvatar = (adminMode && personaActive) ? finalAvatarUrl : (user.user_metadata?.avatar_url || null);
+    const authorAvatar = (adminMode && personaActive) ? (manualAvatarPreview || finalAvatarUrl || null) : (user.user_metadata?.avatar_url || null);
 
     // Create optimistic post
     const optimisticPost: CommunityPost = {
@@ -1303,9 +1337,18 @@ export default function Community({ user, isImportMode = false, isActive = true 
                         <div 
                           className="relative w-16 h-16 rounded-full bg-zinc-800 border-2 border-white/10 flex items-center justify-center overflow-hidden cursor-pointer group shrink-0"
                           onClick={() => manualAvatarInputRef.current?.click()}
+                          title="Clique para enviar imagem do dispositivo"
                         >
                           {manualAvatarPreview && manualAvatarPreview.trim() ? (
-                            <img src={manualAvatarPreview.trim()} loading="lazy" decoding="async" className="w-full h-full object-cover" />
+                            <img
+                              src={manualAvatarPreview.trim()}
+                              loading="lazy"
+                              decoding="async"
+                              className="w-full h-full object-cover"
+                              onError={(e) => {
+                                (e.target as HTMLImageElement).src = getRandomWomanAvatar(1);
+                              }}
+                            />
                           ) : (
                             <UserIcon size={24} className="text-gray-600" />
                           )}
@@ -1322,6 +1365,7 @@ export default function Community({ user, isImportMode = false, isActive = true 
                             className={`w-full bg-black/40 border border-white/10 rounded-xl px-4 py-2 text-sm text-white outline-none focus:border-${isImportMode ? 'blue-500' : 'primary'}`}
                           />
                           <button 
+                            type="button"
                             onClick={() => {
                               if (!manualAuthorName.trim()) {
                                 toast.error(t('admin.persona_name_required'));
@@ -1330,10 +1374,57 @@ export default function Community({ user, isImportMode = false, isActive = true 
                               setPersonaActive(true);
                               toast.success(`${t('admin.persona_active')} ${manualAuthorName}`);
                             }}
-                            className={`w-full ${isImportMode ? 'bg-blue-500/20 hover:bg-blue-500/40 text-blue-500' : 'bg-primary/20 hover:bg-primary/40 text-primary'} text-[10px] font-black py-2 rounded-lg transition-all`}
+                            className={`w-full ${isImportMode ? 'bg-blue-500/20 hover:bg-blue-500/40 text-blue-500' : 'bg-primary/20 hover:bg-primary/40 text-primary'} text-[10px] font-black py-2 rounded-lg transition-all cursor-pointer`}
                           >
                             {t('admin.confirm_persona')}
                           </button>
+                        </div>
+                      </div>
+
+                      {/* RandomUser Avatar Picker + Device Upload */}
+                      <div className="space-y-1.5 pt-2 border-t border-white/5">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <span className="text-[10px] font-black text-gray-400 uppercase tracking-wider">Avatares Aleatórios (RandomUser)</span>
+                          <div className="flex items-center gap-3">
+                            <button
+                              type="button"
+                              onClick={rerollPersonaAvatars}
+                              className="text-[10px] font-bold text-emerald-400 hover:text-emerald-300 flex items-center gap-1 cursor-pointer bg-emerald-500/10 hover:bg-emerald-500/20 px-2.5 py-1 rounded-lg border border-emerald-500/20 transition-colors"
+                            >
+                              <RefreshCw size={11} />
+                              Sortear mais
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => manualAvatarInputRef.current?.click()}
+                              className="text-[10px] font-bold text-blue-400 hover:text-blue-300 flex items-center gap-1 cursor-pointer"
+                            >
+                              <ImageIcon size={12} />
+                              Enviar foto do dispositivo
+                            </button>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                          {personaAvatarOptions.map((avUrl, idx) => (
+                            <button
+                              key={`${avUrl}-${idx}`}
+                              type="button"
+                              onClick={() => handleSelectPersonaAvatar(avUrl)}
+                              className={`w-9 h-9 rounded-full overflow-hidden border-2 shrink-0 transition-transform cursor-pointer ${
+                                manualAvatarPreview === avUrl && !manualAvatarFile
+                                  ? 'border-blue-500 scale-105 ring-2 ring-blue-500/30'
+                                  : 'border-white/10 opacity-70 hover:opacity-100'
+                              }`}
+                            >
+                              <img
+                                src={avUrl}
+                                alt={`Avatar ${idx + 1}`}
+                                loading="lazy"
+                                decoding="async"
+                                className="w-full h-full object-cover"
+                              />
+                            </button>
+                          ))}
                         </div>
                       </div>
                     </>

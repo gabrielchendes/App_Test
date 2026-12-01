@@ -820,8 +820,9 @@ const handleRequest = async (req: Request): Promise<Response> => {
       const purchaseDate = payload.data?.purchase?.approved_date || payload.data?.purchase?.order_date || payload.creation_date;
       const formattedDate = purchaseDate ? new Date(purchaseDate).toISOString() : new Date().toISOString();
 
-      await supabaseAdmin.from("sales").upsert({
-        transaction_id: transactionId || ("TRX_" + Date.now()),
+      const txKey = transactionId || ("TRX_" + Date.now());
+      const salePayload: any = {
+        transaction_id: txKey,
         buyer_name: buyerName || "Comprador Hotmart",
         buyer_email: email,
         buyer_phone: payload.data?.buyer?.checkout_phone || null,
@@ -836,7 +837,50 @@ const handleRequest = async (req: Request): Promise<Response> => {
         purchase_date: formattedDate,
         raw_payload: payload,
         updated_at: new Date().toISOString()
-      }, { onConflict: "transaction_id" });
+      };
+
+      const { error: upsertErr } = await supabaseAdmin
+        .from("sales")
+        .upsert(salePayload, { onConflict: "transaction_id" });
+
+      if (upsertErr) {
+        console.warn("[Hotmart Edge Function] Sales upsert fallback:", upsertErr.message || upsertErr);
+        const { data: existingSale } = await supabaseAdmin
+          .from("sales")
+          .select("id")
+          .eq("transaction_id", txKey)
+          .maybeSingle();
+
+        if (existingSale?.id) {
+          const { error: updErr } = await supabaseAdmin
+            .from("sales")
+            .update(salePayload)
+            .eq("id", existingSale.id);
+          if (updErr) {
+            await supabaseAdmin
+              .from("sales")
+              .update({ status: saleStatus, amount: rawAmount, payment_type: paymentType })
+              .eq("id", existingSale.id);
+          }
+        } else {
+          const { error: insErr } = await supabaseAdmin.from("sales").insert(salePayload);
+          if (insErr) {
+            await supabaseAdmin.from("sales").insert({
+              transaction_id: txKey,
+              buyer_name: salePayload.buyer_name,
+              buyer_email: salePayload.buyer_email,
+              product_id: salePayload.product_id,
+              product_name: salePayload.product_name,
+              product_type: salePayload.product_type,
+              amount: rawAmount,
+              currency: currency,
+              payment_type: paymentType,
+              status: saleStatus,
+              purchase_date: formattedDate
+            });
+          }
+        }
+      }
     } catch (sErr) {
       console.warn("[Hotmart Edge Function] Aviso ao salvar na tabela sales:", sErr);
     }

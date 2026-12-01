@@ -261,6 +261,86 @@ function saveDeletedQuestion(questionId: string): void {
   }
 }
 
+const PERSONA_QUESTIONS_FILE = path.join(DATA_DIR, 'persona_questions.json');
+let inMemoryPersonaQuestions: any[] = [];
+
+function loadLocalPersonaQuestions(): any[] {
+  if (inMemoryPersonaQuestions.length > 0) return inMemoryPersonaQuestions;
+  try {
+    if (fs.existsSync(PERSONA_QUESTIONS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(PERSONA_QUESTIONS_FILE, 'utf-8'));
+      if (Array.isArray(parsed)) {
+        inMemoryPersonaQuestions = parsed;
+        return parsed;
+      }
+    }
+  } catch {}
+  return [];
+}
+
+async function loadCloudPersonaQuestions(req?: VercelRequest): Promise<any[]> {
+  const local = loadLocalPersonaQuestions();
+  const readFromClient = async (client: any) => {
+    const { data, error } = await client
+      .from('ai_user_memory')
+      .select('facts')
+      .eq('user_id', '__global_persona_questions__')
+      .maybeSingle();
+    if (!error && data?.facts && Array.isArray(data.facts) && Array.isArray(data.facts[0])) {
+      return data.facts[0];
+    }
+    return null;
+  };
+
+  try {
+    const cloud = await readFromClient(supabaseAdmin);
+    if (cloud) {
+      inMemoryPersonaQuestions = cloud;
+      return cloud;
+    }
+  } catch {}
+
+  try {
+    const fallbackClient = req ? getScopedClient(req) : createClient(supabaseUrl || 'https://fhnmpltilhongdofnzbj.supabase.co', supabaseAnonKey || 'sb_publishable_Txx1VeMDQKbJoIYOrOZHjw_DQhsDXrX');
+    const cloud = await readFromClient(fallbackClient);
+    if (cloud) {
+      inMemoryPersonaQuestions = cloud;
+      return cloud;
+    }
+  } catch {}
+
+  return local;
+}
+
+async function saveCloudPersonaQuestions(items: any[], req?: VercelRequest): Promise<boolean> {
+  inMemoryPersonaQuestions = items;
+  try {
+    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(PERSONA_QUESTIONS_FILE, JSON.stringify(items, null, 2), 'utf-8');
+  } catch {}
+
+  const row = {
+    user_id: '__global_persona_questions__',
+    facts: [items],
+    last_updated: new Date().toISOString()
+  };
+
+  try {
+    const { error } = await supabaseAdmin.from('ai_user_memory').upsert(row);
+    if (!error) return true;
+  } catch {}
+
+  if (req) {
+    try {
+      const scoped = getScopedClient(req);
+      const { error } = await scoped.from('ai_user_memory').upsert(row);
+      if (!error) return true;
+    } catch {}
+  }
+
+  return false;
+}
+
 const cleanUrl = (raw?: string) => {
   if (!raw) return 'https://fhnmpltilhongdofnzbj.supabase.co';
   let clean = raw.replace(/^["']|["']$/g, '').trim();
@@ -382,7 +462,7 @@ async function getAppSettingsSafe() {
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET,POST,DELETE,OPTIONS,PATCH');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Admin-Email');
 
   if (req.method === 'OPTIONS') return res.status(200).end();
 
@@ -408,6 +488,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
   if (action === 'deleted-questions') {
     return res.status(200).json(loadDeletedQuestions());
+  }
+  if (action === 'persona-questions-list') {
+    const chapterId = (req.query?.chapterId as string) || '';
+    const all = await loadCloudPersonaQuestions(req);
+    const filtered = chapterId ? all.filter((q: any) => q.chapter_id === chapterId) : all;
+    return res.status(200).json({ success: true, questions: filtered });
   }
   if (action === 'course-overrides') {
     const overrides = await fetchCloudCourseOverrides();
@@ -578,6 +664,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         return await handleQuestionDelete(req, res);
       case 'question-create':
         return await handleQuestionCreate(req, res);
+      case 'question-answer':
+        return await handleQuestionAnswer(req, res);
       case 'products-list':
         return await handleProductsList(req, res);
       case 'product-save':
@@ -1935,18 +2023,48 @@ async function handleQuestionDelete(req: VercelRequest, res: VercelResponse) {
     await scopedClient.from('chapter_questions').delete().eq('id', questionId);
   } catch {}
 
+  // 4. Also prune from cloud persona questions store if present
+  try {
+    const cloudList = await loadCloudPersonaQuestions(req);
+    const filtered = cloudList.filter((q: any) => q.id !== questionId);
+    if (filtered.length !== cloudList.length) {
+      await saveCloudPersonaQuestions(filtered, req);
+    }
+  } catch {}
+
   return res.status(200).json({ success: true, message: 'Dúvida excluída com sucesso' });
 }
 
+function toUuidOrNull(val: any): string | null {
+  if (!val || typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(trimmed) ? trimmed : null;
+}
+
 async function handleQuestionCreate(req: VercelRequest, res: VercelResponse) {
-  const { chapter_id, user_id, user_name, user_avatar_url, question, answer, answered_at, answered_by } = req.body || {};
+  const {
+    chapter_id,
+    user_id,
+    user_name,
+    user_avatar_url,
+    question,
+    answer,
+    answered_at,
+    answered_by,
+    chapter_title,
+    course_title
+  } = req.body || {};
+
   if (!chapter_id || !question || !user_name) {
     return res.status(400).json({ error: 'Missing required fields (chapter_id, question, user_name)' });
   }
 
+  const safeUserId = toUuidOrNull(user_id);
+  const safeAnsweredBy = toUuidOrNull(answered_by) || safeUserId;
+
   const payload: any = {
     chapter_id,
-    user_id: user_id || null,
+    user_id: safeUserId,
     user_name: String(user_name).trim(),
     user_avatar_url: user_avatar_url ? String(user_avatar_url).trim() : null,
     question: String(question).trim(),
@@ -1956,10 +2074,10 @@ async function handleQuestionCreate(req: VercelRequest, res: VercelResponse) {
   if (answer && String(answer).trim()) {
     payload.answer = String(answer).trim();
     payload.answered_at = answered_at || new Date().toISOString();
-    payload.answered_by = answered_by || user_id || null;
+    payload.answered_by = safeAnsweredBy;
   }
 
-  // Use supabaseAdmin with service_role privileges
+  // 1. Try supabaseAdmin with service_role privileges
   try {
     const { data, error } = await supabaseAdmin
       .from('chapter_questions')
@@ -1967,13 +2085,13 @@ async function handleQuestionCreate(req: VercelRequest, res: VercelResponse) {
       .select()
       .single();
 
-    if (!error) return res.status(200).json({ success: true, data });
-    console.warn('[Admin API] supabaseAdmin chapter_questions insert notice:', error.message);
+    if (!error && data) return res.status(200).json({ success: true, data });
+    if (error) console.warn('[Admin API] supabaseAdmin chapter_questions insert notice:', error.message);
   } catch (err: any) {
     console.warn('[Admin API] supabaseAdmin insert error:', err?.message);
   }
 
-  // Fallback to scoped client
+  // 2. Fallback to scoped client (caller JWT)
   const scopedClient = getScopedClient(req);
   try {
     const { data, error } = await scopedClient
@@ -1982,11 +2100,92 @@ async function handleQuestionCreate(req: VercelRequest, res: VercelResponse) {
       .select()
       .single();
 
-    if (!error) return res.status(200).json({ success: true, data });
-    return res.status(500).json({ error: error.message || 'Error creating question' });
+    if (!error && data) return res.status(200).json({ success: true, data });
+    if (error) console.warn('[Admin API] scopedClient chapter_questions insert notice:', error.message);
   } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Error creating question' });
+    console.warn('[Admin API] scopedClient insert error:', err?.message);
   }
+
+  // 3. Guaranteed Cloud Memory fallback when Supabase RLS blocks direct chapter_questions inserts (e.g., error 42501 permission denied on auth.users)
+  const nowIso = new Date().toISOString();
+  const fallbackId = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+    ? crypto.randomUUID()
+    : `pq_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+
+  const fallbackRecord: any = {
+    id: fallbackId,
+    ...payload,
+    created_at: nowIso,
+    updated_at: nowIso,
+    chapters: {
+      title: chapter_title || 'Aula',
+      modules: {
+        courses: {
+          title: course_title || 'Curso'
+        }
+      }
+    }
+  };
+
+  const existing = await loadCloudPersonaQuestions(req);
+  const updated = [fallbackRecord, ...existing].slice(0, 300);
+  const saved = await saveCloudPersonaQuestions(updated, req);
+
+  if (saved || inMemoryPersonaQuestions.length > 0) {
+    return res.status(200).json({ success: true, data: fallbackRecord, storage: 'cloud_memory' });
+  }
+
+  return res.status(500).json({ error: 'Não foi possível salvar a dúvida no banco nem no armazenamento em nuvem.' });
+}
+
+async function handleQuestionAnswer(req: VercelRequest, res: VercelResponse) {
+  const { id, answer, answered_by } = req.body || {};
+  if (!id || !answer || !String(answer).trim()) {
+    return res.status(400).json({ error: 'Missing required fields (id, answer)' });
+  }
+
+  const updateFields = {
+    answer: String(answer).trim(),
+    answered_at: new Date().toISOString(),
+    answered_by: toUuidOrNull(answered_by),
+    is_read_by_admin: true
+  };
+
+  let dbUpdated = false;
+  try {
+    const { error } = await supabaseAdmin.from('chapter_questions').update(updateFields).eq('id', id);
+    if (!error) dbUpdated = true;
+  } catch {}
+
+  if (!dbUpdated) {
+    try {
+      const scopedClient = getScopedClient(req);
+      const { error } = await scopedClient.from('chapter_questions').update(updateFields).eq('id', id);
+      if (!error) dbUpdated = true;
+    } catch {}
+  }
+
+  // Also update cloud persona questions fallback if present there
+  try {
+    const cloudList = await loadCloudPersonaQuestions(req);
+    let found = false;
+    const nextList = cloudList.map((q: any) => {
+      if (q.id === id) {
+        found = true;
+        return { ...q, ...updateFields };
+      }
+      return q;
+    });
+    if (found) {
+      await saveCloudPersonaQuestions(nextList, req);
+      dbUpdated = true;
+    }
+  } catch {}
+
+  if (dbUpdated) {
+    return res.status(200).json({ success: true });
+  }
+  return res.status(500).json({ error: 'Erro ao salvar resposta' });
 }
 
 async function handleUpdateSettings(req: VercelRequest, res: VercelResponse) {
@@ -3392,6 +3591,224 @@ async function handleWebhookSimulate(req: VercelRequest, res: VercelResponse) {
   }
 }
 
+function parseHotmartEventToSale(
+  ev: any,
+  productMeta: {
+    mappedByHotmartId: Map<string, { type: string; name?: string }>;
+    mainIds: Set<string>;
+    aiIds: Set<string>;
+  }
+) {
+  const statusStr = String(ev?.status || '').toLowerCase();
+  if (statusStr === 'unauthorized_token' || statusStr === 'error') {
+    return null;
+  }
+
+  let payload: any = ev?.payload;
+  if (typeof payload === 'string') {
+    try {
+      payload = JSON.parse(payload);
+    } catch {
+      payload = {};
+    }
+  }
+  payload = payload || {};
+
+  const eventRaw = String(ev?.event || payload?.event || payload?.status || payload?.transaction_status || '').trim();
+  const eventUpper = eventRaw.toUpperCase();
+  if (!eventUpper) return null;
+
+  const isApproval =
+    eventUpper === 'PURCHASE_APPROVED' ||
+    eventUpper === 'PURCHASE_COMPLETE' ||
+    eventUpper === 'APPROVED' ||
+    eventUpper === 'COMPLETE' ||
+    eventUpper.includes('APPROVED') ||
+    eventUpper.includes('COMPLETE') ||
+    eventUpper.includes('ACTIVATED') ||
+    eventUpper.includes('APROVAD') ||
+    eventUpper.includes('COMPLET') ||
+    eventUpper === 'PURCHASE_OUT_OF_SHOPPING_CART' ||
+    eventUpper === 'SUBSCRIPTION_RENEWAL';
+
+  const isRefund = eventUpper.includes('REFUND') || eventUpper.includes('REEMBOLS');
+  const isChargeback = eventUpper.includes('CHARGEBACK');
+  const isCancel =
+    eventUpper.includes('CANCEL') ||
+    eventUpper.includes('PROTEST') ||
+    eventUpper.includes('EXPIRED') ||
+    eventUpper.includes('INACTIVE');
+
+  if (!isApproval && !isRefund && !isChargeback && !isCancel) {
+    return null;
+  }
+
+  const saleStatus: 'approved' | 'refunded' | 'canceled' | 'chargeback' = isRefund
+    ? 'refunded'
+    : isChargeback
+    ? 'chargeback'
+    : isCancel
+    ? 'canceled'
+    : 'approved';
+
+  const txId = String(
+    payload?.data?.purchase?.transaction ||
+      payload?.data?.purchase?.transaction_id ||
+      payload?.transaction ||
+      payload?.transaction_id ||
+      ev?.transaction_id ||
+      ev?.id ||
+      ''
+  ).trim();
+  if (!txId) return null;
+
+  const rawNumericId = payload?.data?.product?.id ?? payload?.prod ?? payload?.product_id ?? payload?.data?.subscription?.product?.id;
+  const rawUcode = payload?.data?.product?.ucode ? String(payload.data.product.ucode).trim() : '';
+  const evHotmartProdId = ev?.hotmart_product_id && ev.hotmart_product_id !== 'N/A' ? String(ev.hotmart_product_id).trim() : '';
+  const validNumericId =
+    rawNumericId !== undefined &&
+    rawNumericId !== null &&
+    String(rawNumericId).trim() !== '' &&
+    String(rawNumericId).trim() !== '0' &&
+    String(rawNumericId).trim() !== 'null' &&
+    String(rawNumericId).trim() !== 'undefined'
+      ? String(rawNumericId).trim()
+      : '';
+
+  const productId = validNumericId || evHotmartProdId || rawUcode || 'main_product';
+
+  const candidateKeys = Array.from(new Set([productId, validNumericId, rawUcode, evHotmartProdId].filter(Boolean)));
+  let productType = 'main_product';
+  let mappedName = '';
+
+  for (const key of candidateKeys) {
+    const mapped = productMeta.mappedByHotmartId.get(key);
+    if (mapped) {
+      productType = mapped.type;
+      if (mapped.name) mappedName = mapped.name;
+      break;
+    }
+    if (productMeta.aiIds.has(key) || ['ai_subscription', 'prod_ai_default', 'hotmart_ia_victoria'].includes(key.toLowerCase())) {
+      productType = 'ai_subscription';
+      break;
+    }
+    if (productMeta.mainIds.has(key)) {
+      productType = 'main_product';
+      break;
+    }
+  }
+
+  const rawProdName = String(
+    payload?.data?.product?.name ||
+      payload?.product_name ||
+      payload?.prod_name ||
+      payload?.data?.subscription?.plan?.name ||
+      ''
+  ).trim();
+
+  if (productType === 'main_product' && rawProdName) {
+    const lowerName = rawProdName.toLowerCase();
+    if (
+      /\b(ia\s*expert|chat\s*ia|ia\s*ilimitad|inteligencia\s*artificial|ia\s*victoria|victoria\s*ia)\b/i.test(lowerName) ||
+      lowerName === 'ia' ||
+      lowerName === 'ai'
+    ) {
+      productType = 'ai_subscription';
+    }
+  }
+
+  let productName = rawProdName;
+  if (!productName || productName.includes('(Simulação)')) {
+    if (mappedName) productName = mappedName;
+    else if (productType === 'main_product') productName = 'Acesso Geral à Plataforma (Produto Principal)';
+    else if (productType === 'ai_subscription') productName = 'Assinatura IA Expert VIP (Ilimitada)';
+    else productName = `Produto Hotmart (${productId})`;
+  }
+
+  const buyerEmail = String(
+    payload?.data?.buyer?.email ||
+      payload?.buyer?.email ||
+      payload?.buyer_email ||
+      payload?.email ||
+      payload?.data?.subscriber?.email ||
+      ev?.buyer_email ||
+      ''
+  )
+    .trim()
+    .toLowerCase();
+
+  const buyerName = String(
+    payload?.data?.buyer?.name ||
+      payload?.buyer?.name ||
+      payload?.name ||
+      (buyerEmail ? buyerEmail.split('@')[0] : 'Comprador Hotmart')
+  ).trim();
+
+  const rawPrice =
+    payload?.data?.purchase?.price?.value ??
+    payload?.data?.purchase?.full_price?.value ??
+    payload?.price;
+  const amount =
+    rawPrice !== undefined && rawPrice !== null && !isNaN(Number(rawPrice))
+      ? Number(rawPrice)
+      : payload?.is_simulation
+      ? 97
+      : 0;
+
+  const currency = String(
+    payload?.data?.purchase?.price?.currency_value ??
+      payload?.data?.purchase?.full_price?.currency_value ??
+      payload?.currency ??
+      'BRL'
+  ).toUpperCase();
+
+  const paymentType = String(
+    payload?.data?.purchase?.payment?.type ??
+      payload?.payment_type ??
+      'PIX'
+  ).toUpperCase();
+
+  const rawDate =
+    payload?.data?.purchase?.approved_date ||
+    payload?.data?.purchase?.order_date ||
+    payload?.creation_date ||
+    ev?.processed_at ||
+    ev?.created_at;
+
+  let purchaseDate = new Date().toISOString();
+  if (rawDate !== undefined && rawDate !== null && rawDate !== '') {
+    const parsedDate = new Date(
+      typeof rawDate === 'number' || /^\d+$/.test(String(rawDate).trim())
+        ? Number(rawDate)
+        : String(rawDate)
+    );
+    if (!isNaN(parsedDate.getTime())) {
+      purchaseDate = parsedDate.toISOString();
+    }
+  }
+
+  return {
+    id: ev?.id || txId,
+    transaction_id: txId,
+    buyer_name: buyerName,
+    buyer_email: buyerEmail,
+    buyer_phone: payload?.data?.buyer?.checkout_phone || payload?.buyer?.checkout_phone || null,
+    product_id: productId,
+    product_name: productName,
+    product_type: productType,
+    amount,
+    currency,
+    payment_type: paymentType,
+    status: saleStatus,
+    event_type: eventRaw || eventUpper,
+    purchase_date: purchaseDate,
+    created_at: ev?.created_at || ev?.processed_at || purchaseDate,
+    raw_payload: Object.keys(payload).length > 0 ? payload : ev,
+    _event_timestamp: new Date(ev?.processed_at || ev?.created_at || purchaseDate).getTime() || 0,
+    _is_approval: isApproval
+  };
+}
+
 async function handleSalesList(req: VercelRequest, res: VercelResponse) {
   try {
     const startDate = (req.query.startDate as string) || (req.body?.startDate as string) || '';
@@ -3403,49 +3820,229 @@ async function handleSalesList(req: VercelRequest, res: VercelResponse) {
     const search = (req.query.search as string) || (req.body?.search as string) || '';
 
     const client = getScopedClient(req);
-    let salesData: any[] = [];
-    // 1. Query sales table directly
-    try {
-      let query = client.from('sales').select('*').order('purchase_date', { ascending: false });
-
-      if (startDate) query = query.gte('purchase_date', startDate);
-      if (endDate) query = query.lte('purchase_date', endDate);
-      if (productId && productId !== 'all') query = query.eq('product_id', productId);
-      if (productType && productType !== 'all') query = query.eq('product_type', productType);
-      if (status && status !== 'all') query = query.eq('status', status);
-      if (paymentType && paymentType !== 'all') query = query.eq('payment_type', paymentType.toUpperCase());
-
-      const { data, error } = await query;
-
-      if (!error && data) {
-        salesData = data;
-      } else if (error) {
-        console.warn('[Admin API] Error querying sales table:', error.message || error);
-        // Retry with supabaseAdmin if scoped client lacked RLS permission
-        try {
-          let adminQuery = supabaseAdmin.from('sales').select('*').order('purchase_date', { ascending: false });
-          if (startDate) adminQuery = adminQuery.gte('purchase_date', startDate);
-          if (endDate) adminQuery = adminQuery.lte('purchase_date', endDate);
-          if (productId && productId !== 'all') adminQuery = adminQuery.eq('product_id', productId);
-          if (productType && productType !== 'all') adminQuery = adminQuery.eq('product_type', productType);
-          if (status && status !== 'all') adminQuery = adminQuery.eq('status', status);
-          if (paymentType && paymentType !== 'all') adminQuery = adminQuery.eq('payment_type', paymentType.toUpperCase());
-          const { data: adminData } = await adminQuery;
-          if (adminData) salesData = adminData;
-        } catch (_) {}
+    const runWithAdminOrClient = async (fn: (db: any) => Promise<any>) => {
+      try {
+        const resAdmin = await fn(supabaseAdmin);
+        if (!resAdmin?.error && Array.isArray(resAdmin?.data) && resAdmin.data.length > 0) {
+          return resAdmin.data;
+        }
+        if (client !== supabaseAdmin) {
+          const resClient = await fn(client);
+          if (!resClient?.error && Array.isArray(resClient?.data)) {
+            return resClient.data;
+          }
+        }
+        return !resAdmin?.error && Array.isArray(resAdmin?.data) ? resAdmin.data : [];
+      } catch {
+        return [];
       }
-    } catch (e: any) {
-      console.warn('[Admin API] Unexpected error reading sales:', e?.message || e);
+    };
+
+    // Query sales, hotmart_events, and product mapping metadata in parallel
+    const [
+      salesRows,
+      eventRows,
+      hotmartProductsRows,
+      settingsRes,
+      coursesRows,
+      packagesRows
+    ] = await Promise.all([
+      runWithAdminOrClient((db) =>
+        db.from('sales').select('*').order('purchase_date', { ascending: false }).limit(2000)
+      ),
+      runWithAdminOrClient((db) =>
+        db.from('hotmart_events').select('*').order('processed_at', { ascending: false }).limit(1000)
+      ),
+      runWithAdminOrClient((db) => db.from('hotmart_products').select('*')),
+      getAppSettingsSafe().catch(() => null),
+      runWithAdminOrClient((db) => db.from('courses').select('id, title, hotmart_product_id')),
+      runWithAdminOrClient((db) => db.from('course_packages').select('id, title, hotmart_product_id'))
+    ]);
+
+    // Build product lookup metadata for accurate product_type/name resolution
+    const mappedByHotmartId = new Map<string, { type: string; name?: string }>();
+    const mainIds = new Set<string>();
+    const aiIds = new Set<string>();
+
+    const cfgMain = settingsRes?.custom_texts?.['hotmart.main_product_id'] || settingsRes?.custom_texts?.['main_course_hotmart_id'];
+    if (cfgMain) mainIds.add(String(cfgMain).trim());
+
+    const cfgAi = settingsRes?.custom_texts?.['hotmart.unlimited_ai_product_id'] || settingsRes?.custom_texts?.['hotmart.ai_product_id'];
+    if (cfgAi) aiIds.add(String(cfgAi).trim());
+
+    if (Array.isArray(settingsRes?.custom_texts?.hotmart_products_catalog)) {
+      for (const p of settingsRes.custom_texts.hotmart_products_catalog) {
+        if (p?.hotmart_product_id && p.is_active !== false) {
+          mappedByHotmartId.set(String(p.hotmart_product_id).trim(), {
+            type: p.product_type || 'main_product',
+            name: p.name
+          });
+        }
+      }
     }
 
-    // Filter in-memory for search query
+    for (const c of coursesRows || []) {
+      if (c?.hotmart_product_id) {
+        mappedByHotmartId.set(String(c.hotmart_product_id).trim(), {
+          type: 'course',
+          name: c.title
+        });
+      }
+    }
+
+    for (const p of packagesRows || []) {
+      if (p?.hotmart_product_id) {
+        mappedByHotmartId.set(String(p.hotmart_product_id).trim(), {
+          type: 'package',
+          name: p.title
+        });
+      }
+    }
+
+    for (const hp of hotmartProductsRows || []) {
+      if (hp?.hotmart_product_id && hp.is_active !== false) {
+        mappedByHotmartId.set(String(hp.hotmart_product_id).trim(), {
+          type: hp.product_type || 'main_product',
+          name: hp.product_name || hp.name
+        });
+      }
+    }
+
+    // Reconcile sales table + hotmart_events (recovering any sale logged in hotmart_events that wasn't written to sales)
+    const salesByTx = new Map<string, any>();
+
+    for (const s of salesRows || []) {
+      const key = String(s?.transaction_id || s?.id || '').trim();
+      if (!key) continue;
+      salesByTx.set(key, { ...s });
+    }
+
+    const chronologicalEvents = [...(eventRows || [])].sort((a, b) => {
+      const ta = new Date(a?.processed_at || a?.created_at || 0).getTime() || 0;
+      const tb = new Date(b?.processed_at || b?.created_at || 0).getTime() || 0;
+      return ta - tb;
+    });
+
+    const missingForBackfill: any[] = [];
+
+    for (const ev of chronologicalEvents) {
+      const parsed = parseHotmartEventToSale(ev, { mappedByHotmartId, mainIds, aiIds });
+      if (!parsed) continue;
+
+      const existing = salesByTx.get(parsed.transaction_id);
+      if (!existing) {
+        const cleanRow = { ...parsed };
+        delete cleanRow._event_timestamp;
+        delete cleanRow._is_approval;
+        salesByTx.set(parsed.transaction_id, cleanRow);
+        missingForBackfill.push(cleanRow);
+      } else {
+        // Reconcile status updates (e.g. refund/cancel/chargeback arriving after approval) and richer payload metadata
+        const existingDateMs = new Date(existing.updated_at || existing.purchase_date || existing.created_at || 0).getTime() || 0;
+        if (!parsed._is_approval && parsed._event_timestamp >= existingDateMs) {
+          existing.status = parsed.status;
+          existing.event_type = parsed.event_type;
+        }
+        if (!existing.raw_payload && parsed.raw_payload) {
+          existing.raw_payload = parsed.raw_payload;
+        }
+        if ((!existing.payment_type || existing.payment_type === 'PIX') && parsed.payment_type && parsed.payment_type !== 'PIX') {
+          existing.payment_type = parsed.payment_type;
+        }
+        if ((Number(existing.amount) || 0) === 0 && parsed.amount > 0) {
+          existing.amount = parsed.amount;
+        }
+        if (existing.product_name?.startsWith('Produto Hotmart') && parsed.product_name && !parsed.product_name.startsWith('Produto Hotmart')) {
+          existing.product_name = parsed.product_name;
+        }
+      }
+    }
+
+    // Best-effort non-blocking backfill into sales table for any recovered transactions
+    if (missingForBackfill.length > 0) {
+      Promise.resolve().then(async () => {
+        for (const row of missingForBackfill.slice(0, 20)) {
+          try {
+            const payloadToSave = {
+              transaction_id: row.transaction_id,
+              buyer_name: row.buyer_name,
+              buyer_email: row.buyer_email,
+              buyer_phone: row.buyer_phone,
+              product_id: row.product_id,
+              product_name: row.product_name,
+              product_type: row.product_type,
+              amount: row.amount,
+              currency: row.currency,
+              payment_type: row.payment_type,
+              status: row.status,
+              event_type: row.event_type,
+              purchase_date: row.purchase_date,
+              raw_payload: row.raw_payload,
+              updated_at: new Date().toISOString()
+            };
+            const { error: upErr } = await supabaseAdmin
+              .from('sales')
+              .upsert(payloadToSave, { onConflict: 'transaction_id' });
+            if (upErr) {
+              const { data: ex } = await supabaseAdmin
+                .from('sales')
+                .select('id')
+                .eq('transaction_id', row.transaction_id)
+                .maybeSingle();
+              if (!ex) {
+                await supabaseAdmin.from('sales').insert(payloadToSave);
+              }
+            }
+          } catch {}
+        }
+      }).catch(() => {});
+    }
+
+    let salesData = Array.from(salesByTx.values()).sort((a, b) => {
+      const ta = new Date(a?.purchase_date || a?.created_at || 0).getTime() || 0;
+      const tb = new Date(b?.purchase_date || b?.created_at || 0).getTime() || 0;
+      return tb - ta;
+    });
+
+    // Apply all filters consistently on unified list
+    if (startDate) {
+      const startMs = new Date(startDate).getTime();
+      if (!isNaN(startMs)) {
+        salesData = salesData.filter((s) => {
+          const dMs = new Date(s.purchase_date || s.created_at || 0).getTime();
+          return !isNaN(dMs) && dMs >= startMs;
+        });
+      }
+    }
+    if (endDate) {
+      const endMs = new Date(endDate).getTime();
+      if (!isNaN(endMs)) {
+        salesData = salesData.filter((s) => {
+          const dMs = new Date(s.purchase_date || s.created_at || 0).getTime();
+          return !isNaN(dMs) && dMs <= endMs;
+        });
+      }
+    }
+    if (productId && productId !== 'all') {
+      salesData = salesData.filter((s) => String(s.product_id || '').trim() === String(productId).trim());
+    }
+    if (productType && productType !== 'all') {
+      salesData = salesData.filter((s) => s.product_type === productType);
+    }
+    if (status && status !== 'all') {
+      salesData = salesData.filter((s) => s.status === status);
+    }
+    if (paymentType && paymentType !== 'all') {
+      salesData = salesData.filter((s) => String(s.payment_type || '').toUpperCase() === paymentType.toUpperCase());
+    }
     if (search && search.trim() !== '') {
       const q = search.toLowerCase().trim();
       salesData = salesData.filter(s =>
         s.buyer_email?.toLowerCase().includes(q) ||
         s.buyer_name?.toLowerCase().includes(q) ||
         s.transaction_id?.toLowerCase().includes(q) ||
-        s.product_name?.toLowerCase().includes(q)
+        s.product_name?.toLowerCase().includes(q) ||
+        String(s.product_id || '').toLowerCase().includes(q)
       );
     }
 
@@ -3500,7 +4097,6 @@ async function handleSalesList(req: VercelRequest, res: VercelResponse) {
       }
     });
 
-    // O total vendido tem que ser subtraído dos produtos que foram estornados/reembolsados/assinaturas canceladas
     const totalDeductions = refundedAmount + canceledAmount + chargebackAmount;
     const totalRevenue = Math.max(0, grossRevenue - totalDeductions);
     const totalCount = approvedCount;

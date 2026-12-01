@@ -36,9 +36,9 @@ import { supabase } from '../lib/supabase';
 import { dataCache } from '../lib/cache';
 import { cn } from '../lib/utils';
 
-// Helper to generate realistic female portraits from randomuser.me (IDs 1-95)
+// Helper to generate realistic female portraits from randomuser.me (IDs 1-99)
 export const getRandomWomanAvatar = (num?: number): string => {
-  const id = num !== undefined ? num : (Math.floor(Math.random() * 95) + 1);
+  const id = num !== undefined ? num : (Math.floor(Math.random() * 99) + 1);
   return `https://randomuser.me/api/portraits/women/${id}.jpg`;
 };
 
@@ -494,11 +494,11 @@ export const AdminAiContentCreator: React.FC<AdminAiContentCreatorProps> = ({
     }
   };
 
-  // Shuffle random portraits from RandomUser.me (IDs 1-95)
+  // Shuffle random portraits from RandomUser.me (IDs 1-99)
   const handleShuffleAvatarPool = () => {
     const nums = new Set<number>();
     while (nums.size < 24) {
-      nums.add(Math.floor(Math.random() * 95) + 1);
+      nums.add(Math.floor(Math.random() * 99) + 1);
     }
     setAvatarPool(Array.from(nums).map(n => `https://randomuser.me/api/portraits/women/${n}.jpg`));
     toast.success('Novas 24 fotos aleatórias geradas do RandomUser!');

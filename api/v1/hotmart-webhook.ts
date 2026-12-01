@@ -288,6 +288,40 @@ export async function processHotmartWebhookPayload(payload: any) {
               });
             } catch (_) {}
 
+            // Garante que a venda também exista na tabela sales caso tenha falhado anteriormente
+            try {
+              const { data: existingSale } = await supabaseAdmin
+                .from('sales')
+                .select('id')
+                .eq('transaction_id', transactionId)
+                .maybeSingle();
+              if (!existingSale) {
+                const rawPriceVal = payload.data?.purchase?.price?.value ?? payload.data?.purchase?.full_price?.value ?? payload.price;
+                const amt = rawPriceVal !== undefined && rawPriceVal !== null && !isNaN(Number(rawPriceVal)) ? Number(rawPriceVal) : 0;
+                const curr = String(payload.data?.purchase?.price?.currency_value ?? payload.currency ?? 'BRL').toUpperCase();
+                const payType = String(payload.data?.purchase?.payment?.type ?? payload.payment_type ?? 'PIX').toUpperCase();
+                const pDateRaw = payload.data?.purchase?.approved_date || payload.data?.purchase?.order_date || payload.creation_date;
+                const pDateIso = pDateRaw ? new Date(typeof pDateRaw === 'number' || /^\d+$/.test(String(pDateRaw)) ? Number(pDateRaw) : pDateRaw).toISOString() : new Date().toISOString();
+                await supabaseAdmin.from('sales').insert({
+                  transaction_id: transactionId,
+                  buyer_name: buyerName || 'Comprador Hotmart',
+                  buyer_email: email,
+                  buyer_phone: payload.data?.buyer?.checkout_phone || null,
+                  product_id: hotmartProductId || 'main_product',
+                  product_name: rootName || 'Produto Hotmart (' + (hotmartProductId || 'Sem ID') + ')',
+                  product_type: 'main_product',
+                  amount: amt,
+                  currency: curr,
+                  payment_type: payType,
+                  status: 'approved',
+                  event_type: event,
+                  purchase_date: pDateIso,
+                  raw_payload: payload,
+                  updated_at: new Date().toISOString()
+                });
+              }
+            } catch (_) {}
+
             return {
               success: true,
               message: 'Evento já processado anteriormente e usuário já existe (Idempotência mantida).',
@@ -695,19 +729,59 @@ export async function processHotmartWebhookPayload(payload: any) {
       else resolvedName = 'Produto Hotmart (' + (hotmartProductId || configuredMainId || 'Sem ID') + ')';
     }
 
-    const rawAmount = Number(
-      payload.data?.purchase?.price?.value ?? 
-      payload.data?.purchase?.full_price?.value ?? 
-      payload.price ?? 
-      97
-    ) || 0;
+    const rawPriceVal =
+      payload.data?.purchase?.price?.value ??
+      payload.data?.purchase?.full_price?.value ??
+      payload.price;
+    const rawAmount =
+      rawPriceVal !== undefined && rawPriceVal !== null && !isNaN(Number(rawPriceVal))
+        ? Number(rawPriceVal)
+        : payload.is_simulation
+        ? 97
+        : 0;
 
-    const saleStatus = isApprovalEvent ? 'approved' :
-      event.includes('REFUND') || event.includes('REEMBOLS') ? 'refunded' :
-      event.includes('CANCEL') ? 'canceled' : 'approved';
+    const currency = String(
+      payload.data?.purchase?.price?.currency_value ??
+        payload.data?.purchase?.full_price?.currency_value ??
+        payload.currency ??
+        'BRL'
+    ).toUpperCase();
 
-    await supabaseAdmin.from('sales').upsert({
-      transaction_id: transactionId || ('TRX_' + Date.now()),
+    const paymentType = String(
+      payload.data?.purchase?.payment?.type ??
+        payload.payment_type ??
+        'PIX'
+    ).toUpperCase();
+
+    const saleStatus = isApprovalEvent
+      ? 'approved'
+      : event.includes('REFUND') || event.includes('REEMBOLS')
+      ? 'refunded'
+      : event.includes('CHARGEBACK')
+      ? 'chargeback'
+      : event.includes('CANCEL') || event.includes('PROTEST') || event.includes('EXPIRED')
+      ? 'canceled'
+      : 'approved';
+
+    const rawDate =
+      payload.data?.purchase?.approved_date ||
+      payload.data?.purchase?.order_date ||
+      payload.creation_date;
+    let formattedDate = new Date().toISOString();
+    if (rawDate) {
+      const parsed = new Date(
+        typeof rawDate === 'number' || /^\d+$/.test(String(rawDate).trim())
+          ? Number(rawDate)
+          : String(rawDate)
+      );
+      if (!isNaN(parsed.getTime())) {
+        formattedDate = parsed.toISOString();
+      }
+    }
+
+    const txKey = transactionId || ('TRX_' + Date.now());
+    const salePayload: any = {
+      transaction_id: txKey,
       buyer_name: buyerName || 'Comprador Hotmart',
       buyer_email: email,
       buyer_phone: payload.data?.buyer?.checkout_phone || null,
@@ -715,15 +789,60 @@ export async function processHotmartWebhookPayload(payload: any) {
       product_name: resolvedName,
       product_type: productType,
       amount: rawAmount,
-      currency: 'BRL',
-      payment_type: 'PIX',
+      currency,
+      payment_type: paymentType,
       status: saleStatus,
       event_type: event,
-      purchase_date: new Date().toISOString(),
+      purchase_date: formattedDate,
       raw_payload: payload,
       updated_at: new Date().toISOString()
-    }, { onConflict: 'transaction_id' });
-  } catch (e) {}
+    };
+
+    const { error: upsertErr } = await supabaseAdmin
+      .from('sales')
+      .upsert(salePayload, { onConflict: 'transaction_id' });
+
+    if (upsertErr) {
+      console.warn('[Hotmart Webhook] Sales upsert fallback:', upsertErr.message || upsertErr);
+      const { data: existingSale } = await supabaseAdmin
+        .from('sales')
+        .select('id')
+        .eq('transaction_id', txKey)
+        .maybeSingle();
+
+      if (existingSale?.id) {
+        const { error: updErr } = await supabaseAdmin
+          .from('sales')
+          .update(salePayload)
+          .eq('id', existingSale.id);
+        if (updErr) {
+          await supabaseAdmin
+            .from('sales')
+            .update({ status: saleStatus, amount: rawAmount, payment_type: paymentType })
+            .eq('id', existingSale.id);
+        }
+      } else {
+        const { error: insErr } = await supabaseAdmin.from('sales').insert(salePayload);
+        if (insErr) {
+          await supabaseAdmin.from('sales').insert({
+            transaction_id: txKey,
+            buyer_name: salePayload.buyer_name,
+            buyer_email: salePayload.buyer_email,
+            product_id: salePayload.product_id,
+            product_name: salePayload.product_name,
+            product_type: salePayload.product_type,
+            amount: rawAmount,
+            currency,
+            payment_type: paymentType,
+            status: saleStatus,
+            purchase_date: formattedDate
+          });
+        }
+      }
+    }
+  } catch (e) {
+    console.warn('[Hotmart Webhook] Error persisting sale:', e);
+  }
 
   return {
     success: true,

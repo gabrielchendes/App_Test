@@ -35,10 +35,25 @@ interface AdminTestimonialsProps {
   onTestimonialCountChange?: (unreadCount: number) => void;
 }
 
+// Helper to generate realistic female portraits from randomuser.me (IDs 1-99)
+const getRandomWomanAvatar = (num?: number): string => {
+  const id = num !== undefined ? num : (Math.floor(Math.random() * 99) + 1);
+  return `https://randomuser.me/api/portraits/women/${id}.jpg`;
+};
+
+const generateRandomWomanAvatarsPool = (count = 8): string[] => {
+  const usedIds = new Set<number>();
+  while (usedIds.size < count) {
+    usedIds.add(Math.floor(Math.random() * 99) + 1);
+  }
+  return Array.from(usedIds).map((id) => getRandomWomanAvatar(id));
+};
+
 export const AdminTestimonials: React.FC<AdminTestimonialsProps> = ({
   onTestimonialCountChange
 }) => {
   const [testimonials, setTestimonials] = useState<Testimonial[]>([]);
+  const [testimonialAvatarPool, setTestimonialAvatarPool] = useState<string[]>(() => generateRandomWomanAvatarsPool(8));
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<'all' | 'unread' | 'approved' | 'pending'>('all');
   const [search, setSearch] = useState('');
@@ -452,12 +467,33 @@ export const AdminTestimonials: React.FC<AdminTestimonialsProps> = ({
     toast.success('Ordem de exibição dos depoimentos atualizada na tabela própria!');
   };
 
+  // Open Add Modal with a fresh pool of random avatars
+  const openAddModal = () => {
+    const pool = generateRandomWomanAvatarsPool(8);
+    setTestimonialAvatarPool(pool);
+    setNewUserAvatar(pool[0]);
+    setIsAddModalOpen(true);
+  };
+
+  const rerollAddTestimonialAvatars = () => {
+    const nextPool = generateRandomWomanAvatarsPool(8);
+    setTestimonialAvatarPool(nextPool);
+    setNewUserAvatar(nextPool[0]);
+  };
+
+  const rerollEditTestimonialAvatars = () => {
+    const nextPool = generateRandomWomanAvatarsPool(8);
+    setTestimonialAvatarPool(nextPool);
+    setEditUserAvatar(nextPool[0]);
+  };
+
   // Open Edit Modal
   const openEditModal = (item: Testimonial) => {
     setEditingTestimonial(item);
     setEditAuthorName(item.user_name || '');
     setEditUserEmail(item.user_email || '');
     setEditUserAvatar(item.user_avatar || '');
+    setTestimonialAvatarPool(generateRandomWomanAvatarsPool(8));
     setEditHeadline(item.headline || '');
     setEditContent(item.content || '');
     setEditRating(item.rating || 5);
@@ -722,7 +758,7 @@ export const AdminTestimonials: React.FC<AdminTestimonialsProps> = ({
 
         <div className="flex flex-wrap items-center gap-3">
           <button
-            onClick={() => setIsAddModalOpen(true)}
+            onClick={openAddModal}
             className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-amber-400 to-amber-500 hover:from-amber-300 hover:to-amber-400 text-zinc-950 text-xs font-black uppercase tracking-wider shadow-lg shadow-amber-500/20 hover:shadow-amber-500/30 transition-all active:scale-95 cursor-pointer"
           >
             <Plus size={15} />
@@ -1224,7 +1260,7 @@ export const AdminTestimonials: React.FC<AdminTestimonialsProps> = ({
               </div>
 
               {/* Avatar / Photo */}
-              <div className="space-y-2">
+              <div className="space-y-2.5">
                 <label className="text-xs font-bold text-gray-300 uppercase tracking-wider block">
                   Foto ou Avatar da Autora <span className="text-gray-500 text-[10px]">(Opcional)</span>
                 </label>
@@ -1232,7 +1268,14 @@ export const AdminTestimonials: React.FC<AdminTestimonialsProps> = ({
                 <div className="flex items-center gap-3">
                   {newUserAvatar ? (
                     <div className="relative w-12 h-12 rounded-full overflow-hidden border border-amber-500/50 shrink-0">
-                      <img src={newUserAvatar} alt="Avatar" className="w-full h-full object-cover" />
+                      <img
+                        src={newUserAvatar}
+                        alt="Avatar"
+                        className="w-full h-full object-cover"
+                        onError={(e) => {
+                          (e.target as HTMLImageElement).src = getRandomWomanAvatar(1);
+                        }}
+                      />
                       <button
                         type="button"
                         onClick={() => setNewUserAvatar('')}
@@ -1277,6 +1320,41 @@ export const AdminTestimonials: React.FC<AdminTestimonialsProps> = ({
                         }}
                       />
                     </label>
+                  </div>
+                </div>
+
+                {/* RandomUser Avatars */}
+                <div className="space-y-1.5 pt-2 border-t border-white/5">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="text-[10px] font-black text-gray-400 uppercase tracking-wider">Avatares Aleatórios (RandomUser)</span>
+                    <button
+                      type="button"
+                      onClick={rerollAddTestimonialAvatars}
+                      className="text-[10px] font-bold text-emerald-400 hover:text-emerald-300 flex items-center gap-1 cursor-pointer bg-emerald-500/10 hover:bg-emerald-500/20 px-2.5 py-1 rounded-lg border border-emerald-500/20 transition-colors"
+                    >
+                      <RefreshCw size={11} />
+                      Sortear mais
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                    {testimonialAvatarPool.map((avUrl, idx) => (
+                      <button
+                        key={`${avUrl}-${idx}`}
+                        type="button"
+                        onClick={() => setNewUserAvatar(avUrl)}
+                        className={`w-9 h-9 rounded-full overflow-hidden border-2 shrink-0 transition-transform cursor-pointer ${
+                          newUserAvatar === avUrl ? 'border-amber-500 scale-105 ring-2 ring-amber-500/30' : 'border-white/10 opacity-70 hover:opacity-100'
+                        }`}
+                      >
+                        <img
+                          src={avUrl}
+                          alt={`Avatar ${idx + 1}`}
+                          loading="lazy"
+                          decoding="async"
+                          className="w-full h-full object-cover"
+                        />
+                      </button>
+                    ))}
                   </div>
                 </div>
               </div>
@@ -1463,7 +1541,7 @@ export const AdminTestimonials: React.FC<AdminTestimonialsProps> = ({
               </div>
 
               {/* Avatar / Photo */}
-              <div className="space-y-2">
+              <div className="space-y-2.5">
                 <label className="text-xs font-bold text-gray-300 uppercase tracking-wider block">
                   Foto ou Avatar da Autora <span className="text-gray-500 text-[10px]">(Opcional)</span>
                 </label>
@@ -1471,7 +1549,14 @@ export const AdminTestimonials: React.FC<AdminTestimonialsProps> = ({
                 <div className="flex items-center gap-3">
                   {editUserAvatar ? (
                     <div className="relative w-12 h-12 rounded-full overflow-hidden border border-amber-500/50 shrink-0">
-                      <img src={editUserAvatar} alt="Avatar" className="w-full h-full object-cover" />
+                      <img
+                        src={editUserAvatar}
+                        alt="Avatar"
+                        className="w-full h-full object-cover"
+                        onError={(e) => {
+                          (e.target as HTMLImageElement).src = getRandomWomanAvatar(1);
+                        }}
+                      />
                       <button
                         type="button"
                         onClick={() => setEditUserAvatar('')}
@@ -1517,6 +1602,41 @@ export const AdminTestimonials: React.FC<AdminTestimonialsProps> = ({
                         }}
                       />
                     </label>
+                  </div>
+                </div>
+
+                {/* RandomUser Avatars */}
+                <div className="space-y-1.5 pt-2 border-t border-white/5">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="text-[10px] font-black text-gray-400 uppercase tracking-wider">Avatares Aleatórios (RandomUser)</span>
+                    <button
+                      type="button"
+                      onClick={rerollEditTestimonialAvatars}
+                      className="text-[10px] font-bold text-emerald-400 hover:text-emerald-300 flex items-center gap-1 cursor-pointer bg-emerald-500/10 hover:bg-emerald-500/20 px-2.5 py-1 rounded-lg border border-emerald-500/20 transition-colors"
+                    >
+                      <RefreshCw size={11} />
+                      Sortear mais
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                    {testimonialAvatarPool.map((avUrl, idx) => (
+                      <button
+                        key={`${avUrl}-${idx}`}
+                        type="button"
+                        onClick={() => setEditUserAvatar(avUrl)}
+                        className={`w-9 h-9 rounded-full overflow-hidden border-2 shrink-0 transition-transform cursor-pointer ${
+                          editUserAvatar === avUrl ? 'border-amber-500 scale-105 ring-2 ring-amber-500/30' : 'border-white/10 opacity-70 hover:opacity-100'
+                        }`}
+                      >
+                        <img
+                          src={avUrl}
+                          alt={`Avatar ${idx + 1}`}
+                          loading="lazy"
+                          decoding="async"
+                          className="w-full h-full object-cover"
+                        />
+                      </button>
+                    ))}
                   </div>
                 </div>
               </div>

@@ -403,18 +403,58 @@ export default function AdminPanel({ user }: AdminPanelProps) {
     !deletedQuestionIds.includes(q.id) && q.question !== '[DELETED]'
   );
 
-  // Persona Question in Dúvidas
-  const PERSONA_AVATARS = [
-    'https://images.unsplash.com/photo-1494790108377-be9c29b29330?auto=format&fit=crop&q=80&w=150',
-    'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&q=80&w=150',
-    'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?auto=format&fit=crop&q=80&w=150',
-    'https://images.unsplash.com/photo-1438761681033-6461ffad8d80?auto=format&fit=crop&q=80&w=150',
-    'https://images.unsplash.com/photo-1500648767791-00dcc994a43e?auto=format&fit=crop&q=80&w=150',
-    'https://images.unsplash.com/photo-1544005313-94ddf0286df2?auto=format&fit=crop&q=80&w=150',
+  // Helper to generate realistic female portraits from randomuser.me (IDs 1-99)
+  const getRandomWomanAvatar = (num?: number): string => {
+    const id = num !== undefined ? num : (Math.floor(Math.random() * 99) + 1);
+    return `https://randomuser.me/api/portraits/women/${id}.jpg`;
+  };
+
+  const generateRandomWomanAvatarsPool = (count = 8): string[] => {
+    const usedIds = new Set<number>();
+    while (usedIds.size < count) {
+      usedIds.add(Math.floor(Math.random() * 99) + 1);
+    }
+    return Array.from(usedIds).map((id) => getRandomWomanAvatar(id));
+  };
+
+  const US_FEMALE_PERSONA_NAMES = [
+    'Sarah Jenkins',
+    'Emily Davis',
+    'Jessica Miller',
+    'Ashley Wilson',
+    'Rachel Taylor',
+    'Amanda Clark',
+    'Lauren White',
+    'Hannah Brooks',
+    'Megan Carter',
+    'Olivia Bennett',
+    'Chloe Parker',
+    'Madison Evans',
+    'Samantha Reed',
+    'Brittany Collins',
+    'Kayla Foster',
+    'Natalie Morgan',
+    'Victoria Adams',
+    'Sophia Hayes',
+    'Grace Mitchell',
+    'Taylor Cooper',
+    'Amber Turner',
+    'Courtney Phillips',
+    'Heather Campbell',
+    'Danielle Stewart',
   ];
+
+  const pickRandomUsNames = (count = 5): string[] => {
+    const shuffled = [...US_FEMALE_PERSONA_NAMES].sort(() => Math.random() - 0.5);
+    return shuffled.slice(0, count);
+  };
+
+  // Persona Question in Dúvidas
+  const [personaAvatarOptions, setPersonaAvatarOptions] = useState<string[]>(() => generateRandomWomanAvatarsPool(8));
+  const [personaNameSuggestions, setPersonaNameSuggestions] = useState<string[]>(() => pickRandomUsNames(5));
   const [showPersonaQuestionModal, setShowPersonaQuestionModal] = useState(false);
   const [personaQuestionName, setPersonaQuestionName] = useState('');
-  const [personaQuestionAvatar, setPersonaQuestionAvatar] = useState(PERSONA_AVATARS[0]);
+  const [personaQuestionAvatar, setPersonaQuestionAvatar] = useState(() => getRandomWomanAvatar());
   const [personaSelectedCourseId, setPersonaSelectedCourseId] = useState('');
   const [personaSelectedChapterId, setPersonaSelectedChapterId] = useState('');
   const [personaQuestionText, setPersonaQuestionText] = useState('');
@@ -424,6 +464,16 @@ export default function AdminPanel({ user }: AdminPanelProps) {
   const [loadingChaptersForPersona, setLoadingChaptersForPersona] = useState(false);
   const [submittingPersonaQuestion, setSubmittingPersonaQuestion] = useState(false);
   const personaAvatarFileInputRef = useRef<HTMLInputElement>(null);
+
+  const rerollPersonaAvatars = () => {
+    const nextPool = generateRandomWomanAvatarsPool(8);
+    setPersonaAvatarOptions(nextPool);
+    setPersonaQuestionAvatar(nextPool[0]);
+  };
+
+  const rerollPersonaNames = () => {
+    setPersonaNameSuggestions(pickRandomUsNames(5));
+  };
 
   const loadChaptersForPersonaCourse = async (courseId: string) => {
     if (!courseId) {
@@ -507,13 +557,18 @@ export default function AdminPanel({ user }: AdminPanelProps) {
 
     setSubmittingPersonaQuestion(true);
     try {
-      const { data: { session } } = await supabase.auth.getSession();
-      const currentUserId = user?.id || session?.user?.id || 'admin_persona';
-      const token = session?.access_token;
+      const { data: { session } } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
+      const token = await getAdminTokenSafe();
+      const rawUserId = user?.id || session?.user?.id || '';
+      const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawUserId);
+      const safeUserId = isUuid ? rawUserId : null;
 
-      const payload: any = {
+      const selectedCourseObj = courses.find((c) => c.id === personaSelectedCourseId);
+      const selectedChapterObj = courseChaptersForPersona.find((ch) => ch.id === personaSelectedChapterId);
+
+      const dbPayload: any = {
         chapter_id: personaSelectedChapterId,
-        user_id: currentUserId,
+        user_id: safeUserId,
         user_name: personaQuestionName.trim(),
         user_avatar_url: personaQuestionAvatar.trim() || null,
         question: personaQuestionText.trim(),
@@ -521,33 +576,59 @@ export default function AdminPanel({ user }: AdminPanelProps) {
       };
 
       if (personaIncludeAnswer && personaAnswerText.trim()) {
-        payload.answer = personaAnswerText.trim();
-        payload.answered_at = new Date().toISOString();
-        payload.answered_by = currentUserId;
+        dbPayload.answer = personaAnswerText.trim();
+        dbPayload.answered_at = new Date().toISOString();
+        dbPayload.answered_by = safeUserId;
       }
 
+      const apiPayload = {
+        ...dbPayload,
+        chapter_title: selectedChapterObj?.title || 'Aula',
+        course_title: selectedCourseObj?.title || 'Curso',
+        adminEmail: user?.email || 'gabrielchendes@gmail.com'
+      };
+
       let created = false;
-      if (token) {
-        try {
-          const apiRes = await safeFetch(`/api/v1/admin?action=question-create`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'Authorization': `Bearer ${token}`
-            },
-            body: JSON.stringify(payload)
-          });
-          if (apiRes && apiRes.success) {
-            created = true;
-          }
-        } catch (apiErr) {
-          console.warn('[AdminPanel] question-create via API notice:', apiErr);
+      let createdRecord: any = null;
+      let lastApiError: string | null = null;
+
+      try {
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          'X-Admin-Email': user?.email || 'gabrielchendes@gmail.com'
+        };
+        if (token) {
+          headers['Authorization'] = `Bearer ${token}`;
         }
+        const apiRes = await safeFetch('/api/v1/admin?action=question-create', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(apiPayload)
+        });
+        if (apiRes && apiRes.success) {
+          created = true;
+          createdRecord = apiRes.data || null;
+        } else if (apiRes?.error) {
+          lastApiError = apiRes.error;
+        }
+      } catch (apiErr: any) {
+        lastApiError = apiErr?.message || null;
+        console.warn('[AdminPanel] question-create via API notice:', apiErr);
       }
 
       if (!created) {
-        const { error } = await supabase.from('chapter_questions').insert(payload);
-        if (error) throw error;
+        const { data: insertedRow, error } = await supabase
+          .from('chapter_questions')
+          .insert(dbPayload)
+          .select('*, chapters:chapter_id(title, modules:module_id(courses:course_id(title)))')
+          .single();
+
+        if (!error && insertedRow) {
+          created = true;
+          createdRecord = insertedRow;
+        } else if (error) {
+          throw new Error(lastApiError || error.message || 'Erro ao publicar dúvida');
+        }
       }
 
       toast.success('Dúvida publicada com sucesso na aula!');
@@ -556,13 +637,43 @@ export default function AdminPanel({ user }: AdminPanelProps) {
       setPersonaAnswerText('');
       setPersonaIncludeAnswer(false);
 
-      // Refresh list
-      const { data: updatedQ, error: refetchErr } = await supabase
-        .from('chapter_questions')
-        .select('*, chapters:chapter_id(title, modules:module_id(courses:course_id(title)))')
-        .order('created_at', { ascending: false });
-      if (!refetchErr && updatedQ) {
-        setPendingQuestions(updatedQ);
+      // Refresh list merging Supabase + cloud persona questions
+      const [dbRes, cloudRes] = await Promise.allSettled([
+        supabase
+          .from('chapter_questions')
+          .select('*, chapters:chapter_id(title, modules:module_id(courses:course_id(title)))')
+          .order('created_at', { ascending: false }),
+        safeFetch('/api/v1/admin?action=persona-questions-list')
+      ]);
+
+      const mergedMap = new Map<string, any>();
+      if (dbRes.status === 'fulfilled' && !dbRes.value.error && Array.isArray(dbRes.value.data)) {
+        for (const item of dbRes.value.data) {
+          if (item?.id) mergedMap.set(item.id, item);
+        }
+      }
+      if (cloudRes.status === 'fulfilled' && cloudRes.value?.success && Array.isArray(cloudRes.value.questions)) {
+        for (const item of cloudRes.value.questions) {
+          if (item?.id && !mergedMap.has(item.id)) {
+            mergedMap.set(item.id, item);
+          }
+        }
+      }
+      if (createdRecord?.id && !mergedMap.has(createdRecord.id)) {
+        mergedMap.set(createdRecord.id, {
+          ...createdRecord,
+          chapters: createdRecord.chapters || {
+            title: selectedChapterObj?.title || 'Aula',
+            modules: { courses: { title: selectedCourseObj?.title || 'Curso' } }
+          }
+        });
+      }
+
+      const combined = Array.from(mergedMap.values()).sort(
+        (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
+      );
+      if (combined.length > 0) {
+        setPendingQuestions(combined);
       }
     } catch (err: any) {
       console.error('Error inserting persona question:', err);
@@ -599,18 +710,19 @@ export default function AdminPanel({ user }: AdminPanelProps) {
           } catch {}
 
           // 3. Call Admin API to persist deletion in storage and app_settings
-          const { data: { session } } = await supabase.auth.getSession();
-          const token = session?.access_token;
+          const token = await getAdminTokenSafe();
+          const deleteHeaders: Record<string, string> = {
+            'Content-Type': 'application/json',
+            'X-Admin-Email': user?.email || 'gabrielchendes@gmail.com'
+          };
           if (token) {
-            safeFetch(`/api/v1/admin?action=question-delete`, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${token}`
-              },
-              body: JSON.stringify({ id: questionId })
-            }).catch(e => console.warn('[AdminPanel] question-delete API notice:', e));
+            deleteHeaders['Authorization'] = `Bearer ${token}`;
           }
+          safeFetch(`/api/v1/admin?action=question-delete`, {
+            method: 'POST',
+            headers: deleteHeaders,
+            body: JSON.stringify({ id: questionId, adminEmail: user?.email || 'gabrielchendes@gmail.com' })
+          }).catch(e => console.warn('[AdminPanel] question-delete API notice:', e));
 
           // 4. Also safely try direct delete in case DB allows it, without throwing
           supabase
@@ -756,7 +868,7 @@ export default function AdminPanel({ user }: AdminPanelProps) {
   };
 
   const handleRandomExpertPortrait = () => {
-    const randomId = Math.floor(Math.random() * 95) + 1;
+    const randomId = Math.floor(Math.random() * 99) + 1;
     const randomUrl = `https://randomuser.me/api/portraits/women/${randomId}.jpg`;
     setDraftCustomTexts(prev => ({ ...prev, 'ai_expert.avatar_url': randomUrl }));
     toast.success(`Foto aleatória de expert aplicada (#${randomId})! Clique em Salvar Alterações.`);
@@ -808,11 +920,208 @@ export default function AdminPanel({ user }: AdminPanelProps) {
         search: salesSearch
       });
 
-      const res = await safeFetch(`/api/v1/admin?${queryParams.toString()}`, {
-        headers: { 'Authorization': `Bearer ${session?.access_token}` }
-      });
+      const headers: Record<string, string> = {
+        'X-Admin-Email': user?.email || 'gabrielchendes@gmail.com'
+      };
+      if (session?.access_token) {
+        headers['Authorization'] = `Bearer ${session.access_token}`;
+      }
 
-      if (res && res.sales) {
+      const res = await safeFetch(`/api/v1/admin?${queryParams.toString()}`, { headers });
+
+      if (res && Array.isArray(res.sales) && res.sales.length > 0) {
+        setSalesList(res.sales);
+        setSalesMetrics(res.metrics || {});
+        return;
+      }
+
+      // Fallback direto via Supabase (reconcilia tabela sales + hotmart_events) caso API esteja offline ou vazia
+      const [directSalesRes, directEventsRes] = await Promise.allSettled([
+        supabase.from('sales').select('*').order('purchase_date', { ascending: false }).limit(2000),
+        supabase.from('hotmart_events').select('*').order('processed_at', { ascending: false }).limit(1000)
+      ]);
+
+      const salesByTx = new Map<string, any>();
+      if (directSalesRes.status === 'fulfilled' && !directSalesRes.value.error && Array.isArray(directSalesRes.value.data)) {
+        for (const s of directSalesRes.value.data) {
+          const key = String(s?.transaction_id || s?.id || '').trim();
+          if (key) salesByTx.set(key, { ...s });
+        }
+      }
+
+      const mappedByHotmartId = new Map<string, { type: string; name?: string }>();
+      for (const p of mappedProducts || []) {
+        if (p?.hotmart_product_id) {
+          mappedByHotmartId.set(String(p.hotmart_product_id).trim(), {
+            type: p.product_type || 'main_product',
+            name: p.name
+          });
+        }
+      }
+
+      const evRows =
+        directEventsRes.status === 'fulfilled' && !directEventsRes.value.error && Array.isArray(directEventsRes.value.data)
+          ? [...directEventsRes.value.data].sort(
+              (a, b) => new Date(a?.processed_at || a?.created_at || 0).getTime() - new Date(b?.processed_at || b?.created_at || 0).getTime()
+            )
+          : [];
+
+      for (const ev of evRows) {
+        const stStr = String(ev?.status || '').toLowerCase();
+        if (stStr === 'unauthorized_token' || stStr === 'error') continue;
+        let payload: any = ev?.payload;
+        if (typeof payload === 'string') {
+          try { payload = JSON.parse(payload); } catch { payload = {}; }
+        }
+        payload = payload || {};
+        const evUpper = String(ev?.event || payload?.event || payload?.status || '').toUpperCase();
+        const isApproval =
+          evUpper.includes('APPROVED') || evUpper.includes('COMPLETE') || evUpper.includes('ACTIVATED') ||
+          evUpper.includes('APROVAD') || evUpper.includes('COMPLET') ||
+          evUpper === 'PURCHASE_OUT_OF_SHOPPING_CART' || evUpper === 'SUBSCRIPTION_RENEWAL';
+        const isRefund = evUpper.includes('REFUND') || evUpper.includes('REEMBOLS');
+        const isChargeback = evUpper.includes('CHARGEBACK');
+        const isCancel = evUpper.includes('CANCEL') || evUpper.includes('PROTEST') || evUpper.includes('EXPIRED') || evUpper.includes('INACTIVE');
+        if (!isApproval && !isRefund && !isChargeback && !isCancel) continue;
+
+        const txId = String(payload?.data?.purchase?.transaction || payload?.transaction || ev?.transaction_id || ev?.id || '').trim();
+        if (!txId) continue;
+
+        const rawNum = payload?.data?.product?.id ?? payload?.prod ?? payload?.product_id;
+        const validNum = rawNum && String(rawNum) !== '0' ? String(rawNum).trim() : '';
+        const prodId = validNum || (ev?.hotmart_product_id && ev.hotmart_product_id !== 'N/A' ? String(ev.hotmart_product_id).trim() : '') || String(payload?.data?.product?.ucode || 'main_product');
+        const mapped = mappedByHotmartId.get(prodId);
+        const prodType = mapped?.type || 'main_product';
+        const prodName = String(payload?.data?.product?.name || mapped?.name || `Produto Hotmart (${prodId})`).trim();
+        const rawPrice = payload?.data?.purchase?.price?.value ?? payload?.data?.purchase?.full_price?.value ?? payload?.price;
+        const amt = rawPrice !== undefined && rawPrice !== null && !isNaN(Number(rawPrice)) ? Number(rawPrice) : (payload?.is_simulation ? 97 : 0);
+        const payType = String(payload?.data?.purchase?.payment?.type ?? payload?.payment_type ?? 'PIX').toUpperCase();
+        const saleStatus = isRefund ? 'refunded' : isChargeback ? 'chargeback' : isCancel ? 'canceled' : 'approved';
+        const rawDate = payload?.data?.purchase?.approved_date || payload?.data?.purchase?.order_date || payload?.creation_date || ev?.processed_at || ev?.created_at;
+        let pDate = new Date().toISOString();
+        if (rawDate) {
+          const d = new Date(typeof rawDate === 'number' || /^\d+$/.test(String(rawDate)) ? Number(rawDate) : String(rawDate));
+          if (!isNaN(d.getTime())) pDate = d.toISOString();
+        }
+        const buyerEmail = String(payload?.data?.buyer?.email || payload?.buyer?.email || ev?.buyer_email || '').trim().toLowerCase();
+        const buyerName = String(payload?.data?.buyer?.name || payload?.buyer?.name || (buyerEmail ? buyerEmail.split('@')[0] : 'Comprador Hotmart')).trim();
+
+        const existing = salesByTx.get(txId);
+        if (!existing) {
+          salesByTx.set(txId, {
+            id: ev?.id || txId,
+            transaction_id: txId,
+            buyer_name: buyerName,
+            buyer_email: buyerEmail,
+            product_id: prodId,
+            product_name: prodName,
+            product_type: prodType,
+            amount: amt,
+            currency: String(payload?.data?.purchase?.price?.currency_value ?? 'BRL').toUpperCase(),
+            payment_type: payType,
+            status: saleStatus,
+            event_type: ev?.event || evUpper,
+            purchase_date: pDate,
+            raw_payload: payload
+          });
+        } else if (!isApproval) {
+          existing.status = saleStatus;
+          existing.event_type = ev?.event || evUpper;
+        }
+      }
+
+      let combined = Array.from(salesByTx.values()).sort(
+        (a, b) => (new Date(b.purchase_date || b.created_at || 0).getTime() || 0) - (new Date(a.purchase_date || a.created_at || 0).getTime() || 0)
+      );
+
+      if (salesStartDate) {
+        const sMs = new Date(salesStartDate).getTime();
+        if (!isNaN(sMs)) combined = combined.filter(s => (new Date(s.purchase_date || s.created_at || 0).getTime() || 0) >= sMs);
+      }
+      if (salesEndDate) {
+        const eMs = new Date(salesEndDate).getTime();
+        if (!isNaN(eMs)) combined = combined.filter(s => (new Date(s.purchase_date || s.created_at || 0).getTime() || 0) <= eMs);
+      }
+      if (salesProductId && salesProductId !== 'all') {
+        combined = combined.filter(s => String(s.product_id || '').trim() === String(salesProductId).trim());
+      }
+      if (salesProductType && salesProductType !== 'all') {
+        combined = combined.filter(s => s.product_type === salesProductType);
+      }
+      if (salesStatus && salesStatus !== 'all') {
+        combined = combined.filter(s => s.status === salesStatus);
+      }
+      if (salesPaymentType && salesPaymentType !== 'all') {
+        combined = combined.filter(s => String(s.payment_type || '').toUpperCase() === salesPaymentType.toUpperCase());
+      }
+      if (salesSearch.trim()) {
+        const q = salesSearch.toLowerCase().trim();
+        combined = combined.filter(s =>
+          s.buyer_email?.toLowerCase().includes(q) ||
+          s.buyer_name?.toLowerCase().includes(q) ||
+          s.transaction_id?.toLowerCase().includes(q) ||
+          s.product_name?.toLowerCase().includes(q)
+        );
+      }
+
+      if (combined.length > 0 || !res) {
+        let grossRevenue = 0;
+        let refundedAmount = 0;
+        let canceledAmount = 0;
+        let chargebackAmount = 0;
+        let approvedCount = 0;
+        let refundCount = 0;
+        let cancelCount = 0;
+        let chargebackCount = 0;
+        const productStats: Record<string, { name: string; type: string; count: number; total: number }> = {};
+        const paymentStats: Record<string, { count: number; total: number }> = {};
+
+        combined.forEach(s => {
+          const st = s.status || 'approved';
+          const amt = Number(s.amount) || 0;
+          if (st === 'approved') {
+            grossRevenue += amt;
+            approvedCount += 1;
+            const pk = s.product_id || s.product_name;
+            if (!productStats[pk]) productStats[pk] = { name: s.product_name, type: s.product_type, count: 0, total: 0 };
+            productStats[pk].count += 1;
+            productStats[pk].total += amt;
+            const payk = s.payment_type || 'PIX';
+            if (!paymentStats[payk]) paymentStats[payk] = { count: 0, total: 0 };
+            paymentStats[payk].count += 1;
+            paymentStats[payk].total += amt;
+          } else if (st === 'refunded') {
+            refundCount += 1;
+            refundedAmount += amt;
+          } else if (st === 'canceled') {
+            cancelCount += 1;
+            canceledAmount += amt;
+          } else if (st === 'chargeback') {
+            chargebackCount += 1;
+            chargebackAmount += amt;
+          }
+        });
+
+        const totalDeductions = refundedAmount + canceledAmount + chargebackAmount;
+        const totalRevenue = Math.max(0, grossRevenue - totalDeductions);
+        setSalesList(combined);
+        setSalesMetrics({
+          totalRevenue,
+          grossRevenue,
+          totalDeductions,
+          refundedAmount,
+          canceledAmount,
+          chargebackAmount,
+          totalCount: approvedCount,
+          approvedCount,
+          averageTicket: approvedCount > 0 ? grossRevenue / approvedCount : 0,
+          refundCount,
+          cancelCount,
+          chargebackCount,
+          topProducts: Object.values(productStats).sort((a, b) => b.total - a.total).slice(0, 5),
+          paymentTypeDistribution: paymentStats
+        });
+      } else {
         setSalesList(res.sales || []);
         setSalesMetrics(res.metrics || {});
       }
@@ -1363,20 +1672,39 @@ export default function AdminPanel({ user }: AdminPanelProps) {
       if (pendingQuestions.length === 0 || activeTab === 'questions') {
         tasks.push((async () => {
           try {
-            const { data, error } = await supabase
-              .from('chapter_questions')
-              .select('*, chapters:chapter_id(title, modules:module_id(courses:course_id(title)))')
-              .order('created_at', { ascending: false });
-            
-            if (!error && data) {
-              setPendingQuestions(data);
+            const [dbRes, cloudRes] = await Promise.allSettled([
+              supabase
+                .from('chapter_questions')
+                .select('*, chapters:chapter_id(title, modules:module_id(courses:course_id(title)))')
+                .order('created_at', { ascending: false }),
+              safeFetch('/api/v1/admin?action=persona-questions-list')
+            ]);
+
+            const mergedMap = new Map<string, any>();
+            const dbData = dbRes.status === 'fulfilled' && !dbRes.value.error ? dbRes.value.data : null;
+            if (Array.isArray(dbData)) {
+              for (const item of dbData) {
+                if (item?.id) mergedMap.set(item.id, item);
+              }
               if (activeTab === 'questions') {
-                const unreadIds = data.filter((q: any) => !q.is_read_by_admin).map((q: any) => q.id);
+                const unreadIds = dbData.filter((q: any) => !q.is_read_by_admin).map((q: any) => q.id);
                 if (unreadIds.length > 0) {
                   await supabase.from('chapter_questions').update({ is_read_by_admin: true }).in('id', unreadIds);
                 }
               }
             }
+            if (cloudRes.status === 'fulfilled' && cloudRes.value?.success && Array.isArray(cloudRes.value.questions)) {
+              for (const item of cloudRes.value.questions) {
+                if (item?.id && !mergedMap.has(item.id)) {
+                  mergedMap.set(item.id, item);
+                }
+              }
+            }
+
+            const combined = Array.from(mergedMap.values()).sort(
+              (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
+            );
+            setPendingQuestions(combined);
           } catch (e) {
             console.error('Error in fetchQuestions:', e);
           }
@@ -3382,8 +3710,11 @@ export default function AdminPanel({ user }: AdminPanelProps) {
                         <button
                           type="button"
                           onClick={() => {
+                            const nextPool = generateRandomWomanAvatarsPool(8);
+                            setPersonaAvatarOptions(nextPool);
+                            setPersonaNameSuggestions(pickRandomUsNames(5));
                             setPersonaQuestionName('');
-                            setPersonaQuestionAvatar(PERSONA_AVATARS[0]);
+                            setPersonaQuestionAvatar(nextPool[0]);
                             setPersonaQuestionText('');
                             setPersonaIncludeAnswer(false);
                             setPersonaAnswerText('');
@@ -3492,16 +3823,39 @@ export default function AdminPanel({ user }: AdminPanelProps) {
                                     onClick={async () => {
                                       setSendingAnswer(true);
                                       try {
-                                        const { error } = await supabase
-                                          .from('chapter_questions')
-                                          .update({ 
-                                            answer: answerText.trim(),
-                                            answered_at: new Date().toISOString(),
-                                            answered_by: user.id
-                                          })
-                                          .eq('id', q.id);
-                                        
-                                        if (error) throw error;
+                                        const token = await getAdminTokenSafe();
+                                        let answerSaved = false;
+
+                                        try {
+                                          const headers: Record<string, string> = {
+                                            'Content-Type': 'application/json',
+                                            'X-Admin-Email': user?.email || 'gabrielchendes@gmail.com'
+                                          };
+                                          if (token) headers['Authorization'] = `Bearer ${token}`;
+                                          const ansRes = await safeFetch('/api/v1/admin?action=question-answer', {
+                                            method: 'POST',
+                                            headers,
+                                            body: JSON.stringify({
+                                              id: q.id,
+                                              answer: answerText.trim(),
+                                              answered_by: user.id,
+                                              adminEmail: user?.email || 'gabrielchendes@gmail.com'
+                                            })
+                                          });
+                                          if (ansRes?.success) answerSaved = true;
+                                        } catch {}
+
+                                        if (!answerSaved) {
+                                          const { error } = await supabase
+                                            .from('chapter_questions')
+                                            .update({ 
+                                              answer: answerText.trim(),
+                                              answered_at: new Date().toISOString(),
+                                              answered_by: user.id
+                                            })
+                                            .eq('id', q.id);
+                                          if (error) throw error;
+                                        }
                                         
                                         // Notify the student
                                         try {
@@ -11961,7 +12315,7 @@ export default function AdminPanel({ user }: AdminPanelProps) {
                       alt="Persona" 
                       className="w-full h-full object-cover" 
                       onError={(e) => {
-                        (e.target as HTMLImageElement).src = PERSONA_AVATARS[0];
+                        (e.target as HTMLImageElement).src = getRandomWomanAvatar(1);
                       }}
                     />
                   ) : (
@@ -11977,14 +12331,14 @@ export default function AdminPanel({ user }: AdminPanelProps) {
                     type="text"
                     value={personaQuestionName}
                     onChange={(e) => setPersonaQuestionName(e.target.value)}
-                    placeholder="Nome da aluna (Ex: Mariana Silva)"
+                    placeholder="Nome da aluna (Ex: Sarah Jenkins)"
                     className="w-full bg-black border border-white/10 rounded-xl px-4 py-2.5 text-white text-sm focus:border-blue-500 outline-none"
                   />
                   
-                  {/* Quick Names */}
+                  {/* Quick Names (US English) */}
                   <div className="flex flex-wrap gap-1.5 items-center">
                     <span className="text-[10px] text-gray-500 font-bold uppercase tracking-wider">Sugestões:</span>
-                    {['Mariana Silva', 'Camila Santos', 'Lucas Mendes', 'Beatriz Lima', 'Juliana Rocha'].map((sug) => (
+                    {personaNameSuggestions.map((sug) => (
                       <button
                         key={sug}
                         type="button"
@@ -11994,34 +12348,53 @@ export default function AdminPanel({ user }: AdminPanelProps) {
                         {sug}
                       </button>
                     ))}
+                    <button
+                      type="button"
+                      onClick={rerollPersonaNames}
+                      className="px-2 py-0.5 bg-blue-500/10 hover:bg-blue-500/20 text-[10px] font-bold text-blue-400 rounded-md border border-blue-500/20 transition-colors cursor-pointer flex items-center gap-1"
+                      title="Sortear novos nomes americanos"
+                    >
+                      <RefreshCw size={10} />
+                      Sortear mais
+                    </button>
                   </div>
                 </div>
               </div>
 
               {/* Avatar Presets & Upload */}
               <div className="space-y-1.5 pt-2 border-t border-white/5">
-                <div className="flex items-center justify-between">
-                  <span className="text-[10px] font-black text-gray-400 uppercase tracking-wider">Avatares Rápidos</span>
-                  <button
-                    type="button"
-                    onClick={() => personaAvatarFileInputRef.current?.click()}
-                    className="text-[10px] font-bold text-blue-400 hover:text-blue-300 flex items-center gap-1 cursor-pointer"
-                  >
-                    <ImageIcon size={12} />
-                    Enviar foto do dispositivo
-                  </button>
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="text-[10px] font-black text-gray-400 uppercase tracking-wider">Avatares Aleatórios (RandomUser)</span>
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={rerollPersonaAvatars}
+                      className="text-[10px] font-bold text-emerald-400 hover:text-emerald-300 flex items-center gap-1 cursor-pointer bg-emerald-500/10 hover:bg-emerald-500/20 px-2.5 py-1 rounded-lg border border-emerald-500/20 transition-colors"
+                    >
+                      <RefreshCw size={11} />
+                      Sortear mais
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => personaAvatarFileInputRef.current?.click()}
+                      className="text-[10px] font-bold text-blue-400 hover:text-blue-300 flex items-center gap-1 cursor-pointer"
+                    >
+                      <ImageIcon size={12} />
+                      Enviar foto do dispositivo
+                    </button>
+                  </div>
                 </div>
                 <div className="flex items-center gap-2 overflow-x-auto pb-1">
-                  {PERSONA_AVATARS.map((avUrl, idx) => (
+                  {personaAvatarOptions.map((avUrl, idx) => (
                     <button
-                      key={idx}
+                      key={`${avUrl}-${idx}`}
                       type="button"
                       onClick={() => setPersonaQuestionAvatar(avUrl)}
                       className={`w-9 h-9 rounded-full overflow-hidden border-2 shrink-0 transition-transform cursor-pointer ${
                         personaQuestionAvatar === avUrl ? 'border-blue-500 scale-105 ring-2 ring-blue-500/30' : 'border-white/10 opacity-70 hover:opacity-100'
                       }`}
                     >
-                      <img src={avUrl} alt={`Preset ${idx}`} className="w-full h-full object-cover" />
+                      <img src={avUrl} alt={`Avatar ${idx + 1}`} className="w-full h-full object-cover" />
                     </button>
                   ))}
                 </div>

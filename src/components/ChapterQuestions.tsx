@@ -73,18 +73,27 @@ export default function ChapterQuestions({ chapterId, userId: initialUserId, use
 
   const fetchQuestions = async () => {
     try {
-      const { data, error } = await supabase
-        .from('chapter_questions')
-        .select('*')
-        .eq('chapter_id', chapterId)
-        .order('created_at', { ascending: false });
+      const [dbRes, cloudRes] = await Promise.allSettled([
+        supabase
+          .from('chapter_questions')
+          .select('*')
+          .eq('chapter_id', chapterId)
+          .order('created_at', { ascending: false }),
+        safeFetch(`/api/v1/admin?action=persona-questions-list&chapterId=${encodeURIComponent(chapterId)}`)
+      ]);
 
-      if (error) {
-        if (error.code === '42P01') {
-          console.warn('Questions table not found. Please run the SQL setup in SUPABASE_SETUP.md');
-          return;
+      let dbData: ChapterQuestion[] = [];
+      if (dbRes.status === 'fulfilled') {
+        const { data, error } = dbRes.value;
+        if (error) {
+          if (error.code === '42P01') {
+            console.warn('Questions table not found. Please run the SQL setup in SUPABASE_SETUP.md');
+          } else {
+            console.warn('Note fetching chapter_questions:', error);
+          }
+        } else if (Array.isArray(data)) {
+          dbData = data;
         }
-        throw error;
       }
 
       const deletedIds: string[] = (() => {
@@ -95,9 +104,22 @@ export default function ChapterQuestions({ chapterId, userId: initialUserId, use
         }
       })();
 
-      const activeQuestions = (data || []).filter((q: ChapterQuestion) => 
-        !deletedIds.includes(q.id) && q.question !== '[DELETED]'
-      );
+      const mergedMap = new Map<string, ChapterQuestion>();
+      for (const q of dbData) {
+        if (q?.id) mergedMap.set(q.id, q);
+      }
+      if (cloudRes.status === 'fulfilled' && cloudRes.value?.success && Array.isArray(cloudRes.value.questions)) {
+        for (const q of cloudRes.value.questions) {
+          if (q?.id && !mergedMap.has(q.id)) {
+            mergedMap.set(q.id, q);
+          }
+        }
+      }
+
+      const activeQuestions = Array.from(mergedMap.values())
+        .filter((q: ChapterQuestion) => !deletedIds.includes(q.id) && q.question !== '[DELETED]')
+        .sort((a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime());
+
       setQuestions(activeQuestions);
     } catch (error) {
       console.error('Error fetching questions:', error);
