@@ -104,6 +104,7 @@ import { applyCourseOverrides } from '../lib/courseOverrides';
 import { DEFAULT_UNLIMITED_INFO_HTML } from '../constants/defaultUnlimitedHtml';
 import { lazyWithRetry } from '../lib/lazyWithRetry';
 import { languagePresets } from '../constants/languagePresets';
+import { ensureValidSupabaseSession, reauthenticateSupabaseSession, isRlsOrAuthError } from '../lib/authSession';
 
 const CourseEditor = lazyWithRetry(() => import('./CourseEditor'));
 const CourseViewer = lazyWithRetry(() => import('./CourseViewer'));
@@ -391,33 +392,19 @@ export default function AdminPanel({ user }: AdminPanelProps) {
   const [answeringQuestionId, setAnsweringQuestionId] = useState<string | null>(null);
   const [answerText, setAnswerText] = useState('');
   const [sendingAnswer, setSendingAnswer] = useState(false);
+  const [showQuestionsReauthModal, setShowQuestionsReauthModal] = useState(false);
+  const [questionsReauthEmail, setQuestionsReauthEmail] = useState('');
+  const [questionsReauthPassword, setQuestionsReauthPassword] = useState('');
+  const [showQuestionsReauthPassword, setShowQuestionsReauthPassword] = useState(false);
+  const [questionsReauthError, setQuestionsReauthError] = useState('');
+  const [isQuestionsReauthLoading, setIsQuestionsReauthLoading] = useState(false);
+  const [pendingQuestionsAction, setPendingQuestionsAction] = useState<
+    | { type: 'create_persona' }
+    | { type: 'delete_question'; questionId: string; studentName: string }
+    | null
+  >(null);
 
-  const [localDeletedQuestionIds, setLocalDeletedQuestionIds] = useState<string[]>(() => {
-    try {
-      const raw = localStorage.getItem('app_deleted_question_ids');
-      const parsed = raw ? JSON.parse(raw) : [];
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
-  });
-
-  const deletedQuestionIds: string[] = (() => {
-    const merged = new Set<string>(localDeletedQuestionIds);
-    try {
-      const fromSettings = JSON.parse(settings?.custom_texts?.['deleted_question_ids'] || '[]');
-      if (Array.isArray(fromSettings)) {
-        for (const id of fromSettings) {
-          if (typeof id === 'string' && id.trim()) merged.add(id.trim());
-        }
-      }
-    } catch {}
-    return Array.from(merged);
-  })();
-
-  const activeQuestions = pendingQuestions.filter(q =>
-    q?.id && !deletedQuestionIds.includes(q.id) && q.question !== '[DELETED]'
-  );
+  const activeQuestions = pendingQuestions;
 
   // Helper to generate realistic female portraits from randomuser.me (IDs 1-99)
   const getRandomWomanAvatar = (num?: number): string => {
@@ -573,18 +560,15 @@ export default function AdminPanel({ user }: AdminPanelProps) {
 
     setSubmittingPersonaQuestion(true);
     try {
-      const { data: { session } } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
-      const token = await getAdminTokenSafe();
-      const rawUserId = user?.id || session?.user?.id || '';
+      const validSession = await ensureValidSupabaseSession();
+      const token = validSession?.access_token || await getAdminTokenSafe();
+      const rawUserId = user?.id || validSession?.user?.id || '';
       const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawUserId);
       const safeUserId = isUuid ? rawUserId : null;
 
-      const selectedCourseObj = courses.find((c) => c.id === personaSelectedCourseId);
-      const selectedChapterObj = courseChaptersForPersona.find((ch) => ch.id === personaSelectedChapterId);
-
       const dbPayload: any = {
         chapter_id: personaSelectedChapterId,
-        user_id: safeUserId,
+        user_id: null,
         user_name: personaQuestionName.trim(),
         user_avatar_url: personaQuestionAvatar.trim() || null,
         question: personaQuestionText.trim(),
@@ -599,14 +583,12 @@ export default function AdminPanel({ user }: AdminPanelProps) {
 
       const apiPayload = {
         ...dbPayload,
-        chapter_title: selectedChapterObj?.title || 'Aula',
-        course_title: selectedCourseObj?.title || 'Curso',
         adminEmail: user?.email || 'gabrielchendes@gmail.com'
       };
 
       let created = false;
       let createdRecord: any = null;
-      let lastApiError: string | null = null;
+      let lastErrorMessage = '';
 
       try {
         const headers: Record<string, string> = {
@@ -621,14 +603,14 @@ export default function AdminPanel({ user }: AdminPanelProps) {
           headers,
           body: JSON.stringify(apiPayload)
         });
-        if (apiRes && apiRes.success) {
+        if (apiRes?.success && apiRes?.data?.id) {
           created = true;
-          createdRecord = apiRes.data || null;
+          createdRecord = apiRes.data;
         } else if (apiRes?.error) {
-          lastApiError = apiRes.error;
+          lastErrorMessage = apiRes.error;
         }
       } catch (apiErr: any) {
-        lastApiError = apiErr?.message || null;
+        lastErrorMessage = apiErr?.message || '';
         console.warn('[AdminPanel] question-create via API notice:', apiErr);
       }
 
@@ -643,66 +625,35 @@ export default function AdminPanel({ user }: AdminPanelProps) {
           created = true;
           createdRecord = insertedRow;
         } else if (error) {
-          throw new Error(lastApiError || error.message || 'Erro ao publicar dúvida');
+          const finalErr = lastErrorMessage || error.message || 'Erro ao publicar dúvida na tabela chapter_questions';
+          if (!validSession?.access_token && (isRlsOrAuthError(error) || isRlsOrAuthError(finalErr) || finalErr.includes('403'))) {
+            setPendingQuestionsAction({ type: 'create_persona' });
+            setQuestionsReauthEmail(user?.email || 'gabrielchendes@gmail.com');
+            setQuestionsReauthPassword('');
+            setQuestionsReauthError('Sua sessão no Supabase expirou neste navegador. Confirme sua senha para publicar na tabela chapter_questions.');
+            setShowQuestionsReauthModal(true);
+            return;
+          }
+          throw new Error(finalErr);
         }
       }
 
-      toast.success('Dúvida publicada com sucesso na aula!');
+      toast.success('Dúvida publicada com sucesso!');
       setShowPersonaQuestionModal(false);
       setPersonaQuestionText('');
       setPersonaAnswerText('');
       setPersonaIncludeAnswer(false);
 
-      // Refresh list merging Supabase + cloud persona questions + server deleted IDs
-      const [dbRes, cloudRes, deletedRes] = await Promise.allSettled([
-        supabase
-          .from('chapter_questions')
-          .select('*, chapters:chapter_id(title, modules:module_id(courses:course_id(title)))')
-          .order('created_at', { ascending: false }),
-        safeFetch('/api/v1/admin?action=persona-questions-list'),
-        safeFetch('/api/v1/admin?action=deleted-questions')
-      ]);
+      // Refresh strictly from chapter_questions
+      const { data: refreshedRows, error: refreshErr } = await supabase
+        .from('chapter_questions')
+        .select('*, chapters:chapter_id(title, modules:module_id(courses:course_id(title)))')
+        .order('created_at', { ascending: false });
 
-      const serverDeleted = deletedRes.status === 'fulfilled' && Array.isArray(deletedRes.value)
-        ? deletedRes.value
-        : [];
-      const nextDeletedSet = new Set<string>([...deletedQuestionIds, ...serverDeleted]);
-      if (serverDeleted.length > 0) {
-        const nextDeletedList = Array.from(nextDeletedSet);
-        setLocalDeletedQuestionIds(nextDeletedList);
-        try { localStorage.setItem('app_deleted_question_ids', JSON.stringify(nextDeletedList)); } catch {}
-      }
-
-      const mergedMap = new Map<string, any>();
-      if (dbRes.status === 'fulfilled' && !dbRes.value.error && Array.isArray(dbRes.value.data)) {
-        for (const item of dbRes.value.data) {
-          if (item?.id && !nextDeletedSet.has(item.id) && item.question !== '[DELETED]') {
-            mergedMap.set(item.id, item);
-          }
-        }
-      }
-      if (cloudRes.status === 'fulfilled' && cloudRes.value?.success && Array.isArray(cloudRes.value.questions)) {
-        for (const item of cloudRes.value.questions) {
-          if (item?.id && !mergedMap.has(item.id) && !nextDeletedSet.has(item.id) && item.question !== '[DELETED]') {
-            mergedMap.set(item.id, item);
-          }
-        }
-      }
-      if (createdRecord?.id && !mergedMap.has(createdRecord.id)) {
-        mergedMap.set(createdRecord.id, {
-          ...createdRecord,
-          chapters: createdRecord.chapters || {
-            title: selectedChapterObj?.title || 'Aula',
-            modules: { courses: { title: selectedCourseObj?.title || 'Curso' } }
-          }
-        });
-      }
-
-      const combined = Array.from(mergedMap.values()).sort(
-        (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
-      );
-      if (combined.length > 0) {
-        setPendingQuestions(combined);
+      if (!refreshErr && Array.isArray(refreshedRows)) {
+        setPendingQuestions(refreshedRows);
+      } else if (createdRecord) {
+        setPendingQuestions(prev => [createdRecord, ...prev]);
       }
     } catch (err: any) {
       console.error('Error inserting persona question:', err);
@@ -712,85 +663,128 @@ export default function AdminPanel({ user }: AdminPanelProps) {
     }
   };
 
+  const executeQuestionDelete = async (questionId: string, studentName: string) => {
+    try {
+      const validSession = await ensureValidSupabaseSession();
+      const token = validSession?.access_token || await getAdminTokenSafe();
+      const deleteHeaders: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'X-Admin-Email': user?.email || 'gabrielchendes@gmail.com'
+      };
+      if (token) {
+        deleteHeaders['Authorization'] = `Bearer ${token}`;
+      }
+
+      let deleted = false;
+      let lastErrorMessage = '';
+
+      try {
+        const apiRes = await safeFetch('/api/v1/admin?action=question-delete', {
+          method: 'POST',
+          headers: deleteHeaders,
+          body: JSON.stringify({ id: questionId, adminEmail: user?.email || 'gabrielchendes@gmail.com' })
+        });
+        if (apiRes?.success) {
+          deleted = true;
+        } else if (apiRes?.error) {
+          lastErrorMessage = apiRes.error;
+        }
+      } catch (e: any) {
+        lastErrorMessage = e?.message || '';
+        console.warn('[AdminPanel] question-delete API notice:', e);
+      }
+
+      if (!deleted) {
+        const { data: deletedRows, error } = await supabase
+          .from('chapter_questions')
+          .delete()
+          .eq('id', questionId)
+          .select('id');
+
+        if (error) {
+          const finalErr = lastErrorMessage || error.message || 'Erro ao excluir dúvida da tabela chapter_questions';
+          if (!validSession?.access_token && (isRlsOrAuthError(error) || isRlsOrAuthError(finalErr) || finalErr.includes('403'))) {
+            setPendingQuestionsAction({ type: 'delete_question', questionId, studentName });
+            setQuestionsReauthEmail(user?.email || 'gabrielchendes@gmail.com');
+            setQuestionsReauthPassword('');
+            setQuestionsReauthError('Sua sessão no Supabase expirou neste navegador. Confirme sua senha para excluir da tabela chapter_questions.');
+            setShowQuestionsReauthModal(true);
+            return;
+          }
+          throw new Error(finalErr);
+        }
+
+        if (Array.isArray(deletedRows) && deletedRows.length > 0) {
+          deleted = true;
+        } else {
+          const { data: stillExists } = await supabase
+            .from('chapter_questions')
+            .select('id')
+            .eq('id', questionId)
+            .maybeSingle();
+
+          if (!stillExists) {
+            deleted = true;
+          } else {
+            if (!validSession?.access_token) {
+              setPendingQuestionsAction({ type: 'delete_question', questionId, studentName });
+              setQuestionsReauthEmail(user?.email || 'gabrielchendes@gmail.com');
+              setQuestionsReauthPassword('');
+              setQuestionsReauthError('Sua sessão no Supabase expirou neste navegador. Confirme sua senha para excluir da tabela chapter_questions.');
+              setShowQuestionsReauthModal(true);
+              return;
+            }
+            throw new Error(lastErrorMessage || 'Exclusão bloqueada por política RLS na tabela chapter_questions.');
+          }
+        }
+      }
+
+      if (deleted) {
+        setPendingQuestions(prev => prev.filter(q => q.id !== questionId));
+        toast.success('Dúvida excluída com sucesso!');
+      }
+    } catch (err: any) {
+      console.error('[AdminPanel] Error deleting question from chapter_questions:', err);
+      toast.error(err?.message || 'Erro ao excluir dúvida da tabela chapter_questions.');
+    }
+  };
+
+  const handleConfirmQuestionsReauth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setQuestionsReauthError('');
+    setIsQuestionsReauthLoading(true);
+    try {
+      const { session, error } = await reauthenticateSupabaseSession(questionsReauthEmail, questionsReauthPassword);
+      if (error || !session?.access_token) {
+        setQuestionsReauthError(error || 'Não foi possível validar suas credenciais.');
+        return;
+      }
+      const actionToRun = pendingQuestionsAction;
+      setPendingQuestionsAction(null);
+      setShowQuestionsReauthModal(false);
+      setQuestionsReauthPassword('');
+      toast.success('Sessão confirmada!');
+
+      if (actionToRun?.type === 'create_persona') {
+        await handleSubmitPersonaQuestion();
+      } else if (actionToRun?.type === 'delete_question') {
+        await executeQuestionDelete(actionToRun.questionId, actionToRun.studentName);
+      }
+    } finally {
+      setIsQuestionsReauthLoading(false);
+    }
+  };
+
   const handleDeleteQuestion = (questionId: string, studentName: string) => {
     setConfirmationModal({
       isOpen: true,
       title: 'Excluir Dúvida',
-      message: `Tem certeza que deseja excluir permanentemente a dúvida de "${studentName}"? Esta ação removerá a pergunta e qualquer resposta associada.`,
+      message: `Tem certeza que deseja excluir permanentemente a dúvida de "${studentName}" da tabela chapter_questions? Esta ação removerá a pergunta e qualquer resposta associada.`,
       type: 'danger',
       confirmText: 'Sim, Excluir Dúvida',
       cancelText: 'Cancelar',
       onConfirm: async () => {
-        try {
-          // 1. Immediately remove from local UI state and cache in React state + localStorage
-          setPendingQuestions(prev => prev.filter(q => q.id !== questionId));
-          setLocalDeletedQuestionIds(prev => {
-            const next = prev.includes(questionId) ? prev : [...prev, questionId];
-            try { localStorage.setItem('app_deleted_question_ids', JSON.stringify(next)); } catch {}
-            return next;
-          });
-
-          // 2. Also update settings cache object if present
-          try {
-            const raw = settings?.custom_texts?.['deleted_question_ids'];
-            let list: string[] = [];
-            try { list = JSON.parse(raw || '[]'); } catch {}
-            if (!Array.isArray(list)) list = [];
-            if (!list.includes(questionId)) {
-              list.push(questionId);
-              if (settings?.custom_texts) {
-                settings.custom_texts['deleted_question_ids'] = JSON.stringify(list);
-              }
-            }
-          } catch {}
-
-          // 3. Call Admin API (awaited) to persist deletion in Supabase, cloud memory, and app_settings
-          const token = await getAdminTokenSafe();
-          const deleteHeaders: Record<string, string> = {
-            'Content-Type': 'application/json',
-            'X-Admin-Email': user?.email || 'gabrielchendes@gmail.com'
-          };
-          if (token) {
-            deleteHeaders['Authorization'] = `Bearer ${token}`;
-          }
-
-          let apiSucceeded = false;
-          try {
-            const apiRes = await safeFetch(`/api/v1/admin?action=question-delete`, {
-              method: 'POST',
-              headers: deleteHeaders,
-              body: JSON.stringify({ id: questionId, adminEmail: user?.email || 'gabrielchendes@gmail.com' })
-            });
-            if (apiRes?.success) {
-              apiSucceeded = true;
-              if (Array.isArray(apiRes.deletedIds)) {
-                setLocalDeletedQuestionIds(apiRes.deletedIds);
-                try { localStorage.setItem('app_deleted_question_ids', JSON.stringify(apiRes.deletedIds)); } catch {}
-              }
-            }
-          } catch (e) {
-            console.warn('[AdminPanel] question-delete API notice:', e);
-          }
-
-          // 4. Fallback direct Supabase delete ONLY if backend failed and ID is a valid UUID
-          const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(questionId);
-          if (!apiSucceeded && isUuid) {
-            try {
-              const { error } = await supabase
-                .from('chapter_questions')
-                .delete()
-                .eq('id', questionId);
-              if (error) {
-                console.warn('[AdminPanel] Direct chapter_questions delete notice:', error.message);
-              }
-            } catch {}
-          }
-
-          toast.success('Dúvida excluída com sucesso!');
-        } catch (err: any) {
-          console.warn('[AdminPanel] Notice in handleDeleteQuestion:', err);
-          toast.error('Erro ao excluir dúvida. Tente novamente.');
-        }
+        await executeQuestionDelete(questionId, studentName);
       }
     });
   };
@@ -1678,18 +1672,13 @@ export default function AdminPanel({ user }: AdminPanelProps) {
 
   const getAdminTokenSafe = async (): Promise<string | undefined> => {
     try {
+      const validSession = await ensureValidSupabaseSession();
+      if (validSession?.access_token) {
+        return validSession.access_token;
+      }
       const { data: { session } } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
       if (session?.access_token) {
-        const expiresAt = session.expires_at ? session.expires_at * 1000 : 0;
-        if (expiresAt > 0 && expiresAt < Date.now() + 120000) {
-          const { data: refreshed } = await supabase.auth.refreshSession().catch(() => ({ data: { session: null } }));
-          return refreshed?.session?.access_token || session.access_token;
-        }
         return session.access_token;
-      }
-      const { data: refreshed } = await supabase.auth.refreshSession().catch(() => ({ data: { session: null } }));
-      if (refreshed?.session?.access_token) {
-        return refreshed.session.access_token;
       }
       // Check direct localStorage fallback across all known storage keys
       if (typeof window !== 'undefined') {
@@ -1736,40 +1725,20 @@ export default function AdminPanel({ user }: AdminPanelProps) {
       // Always keep packages freshly loaded
       tasks.push(fetchPackages());
 
-      // Questions
+      // Questions (strictly from chapter_questions)
       if (pendingQuestions.length === 0 || activeTab === 'questions') {
         tasks.push((async () => {
           try {
-            const [dbRes, cloudRes, deletedRes] = await Promise.allSettled([
-              supabase
-                .from('chapter_questions')
-                .select('*, chapters:chapter_id(title, modules:module_id(courses:course_id(title)))')
-                .order('created_at', { ascending: false }),
-              safeFetch('/api/v1/admin?action=persona-questions-list'),
-              safeFetch('/api/v1/admin?action=deleted-questions')
-            ]);
+            const { data: dbData, error: dbErr } = await supabase
+              .from('chapter_questions')
+              .select('*, chapters:chapter_id(title, modules:module_id(courses:course_id(title)))')
+              .order('created_at', { ascending: false });
 
-            const serverDeleted = deletedRes.status === 'fulfilled' && Array.isArray(deletedRes.value)
-              ? deletedRes.value
-              : [];
-            const mergedDeletedSet = new Set<string>([...deletedQuestionIds, ...serverDeleted]);
-            if (serverDeleted.length > 0) {
-              const nextDeletedList = Array.from(mergedDeletedSet);
-              setLocalDeletedQuestionIds(nextDeletedList);
-              try { localStorage.setItem('app_deleted_question_ids', JSON.stringify(nextDeletedList)); } catch {}
-            }
-
-            const mergedMap = new Map<string, any>();
-            const dbData = dbRes.status === 'fulfilled' && !dbRes.value.error ? dbRes.value.data : null;
-            if (Array.isArray(dbData)) {
-              for (const item of dbData) {
-                if (item?.id && !mergedDeletedSet.has(item.id) && item.question !== '[DELETED]') {
-                  mergedMap.set(item.id, item);
-                }
-              }
+            if (!dbErr && Array.isArray(dbData)) {
+              setPendingQuestions(dbData);
               if (activeTab === 'questions') {
                 const unreadIds = dbData
-                  .filter((q: any) => !q.is_read_by_admin && !mergedDeletedSet.has(q.id) && q.question !== '[DELETED]')
+                  .filter((q: any) => q?.id && !q.is_read_by_admin)
                   .map((q: any) => q.id);
                 if (unreadIds.length > 0) {
                   try {
@@ -1777,19 +1746,20 @@ export default function AdminPanel({ user }: AdminPanelProps) {
                   } catch {}
                 }
               }
-            }
-            if (cloudRes.status === 'fulfilled' && cloudRes.value?.success && Array.isArray(cloudRes.value.questions)) {
-              for (const item of cloudRes.value.questions) {
-                if (item?.id && !mergedMap.has(item.id) && !mergedDeletedSet.has(item.id) && item.question !== '[DELETED]') {
-                  mergedMap.set(item.id, item);
-                }
+            } else {
+              const token = await getAdminTokenSafe();
+              const headers: Record<string, string> = {
+                'X-Admin-Email': user?.email || 'gabrielchendes@gmail.com'
+              };
+              if (token) headers['Authorization'] = `Bearer ${token}`;
+              const apiRes = await safeFetch(
+                `/api/v1/admin?action=questions-list${activeTab === 'questions' ? '&markRead=true' : ''}`,
+                { headers }
+              );
+              if (apiRes?.success && Array.isArray(apiRes.questions)) {
+                setPendingQuestions(apiRes.questions);
               }
             }
-
-            const combined = Array.from(mergedMap.values()).sort(
-              (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
-            );
-            setPendingQuestions(combined);
           } catch (e) {
             console.error('Error in fetchQuestions:', e);
           }
@@ -3911,8 +3881,10 @@ export default function AdminPanel({ user }: AdminPanelProps) {
                                     onClick={async () => {
                                       setSendingAnswer(true);
                                       try {
-                                        const token = await getAdminTokenSafe();
+                                        const validSession = await ensureValidSupabaseSession();
+                                        const token = validSession?.access_token || await getAdminTokenSafe();
                                         let answerSaved = false;
+                                        let lastAnswerError = '';
 
                                         try {
                                           const headers: Record<string, string> = {
@@ -3930,19 +3902,30 @@ export default function AdminPanel({ user }: AdminPanelProps) {
                                               adminEmail: user?.email || 'gabrielchendes@gmail.com'
                                             })
                                           });
-                                          if (ansRes?.success) answerSaved = true;
-                                        } catch {}
+                                          if (ansRes?.success) {
+                                            answerSaved = true;
+                                          } else if (ansRes?.error) {
+                                            lastAnswerError = ansRes.error;
+                                          }
+                                        } catch (ansErr: any) {
+                                          lastAnswerError = ansErr?.message || '';
+                                        }
 
                                         if (!answerSaved) {
-                                          const { error } = await supabase
+                                          const { data: updatedRow, error } = await supabase
                                             .from('chapter_questions')
                                             .update({ 
                                               answer: answerText.trim(),
                                               answered_at: new Date().toISOString(),
-                                              answered_by: user.id
+                                              answered_by: user.id,
+                                              is_read_by_admin: true
                                             })
-                                            .eq('id', q.id);
-                                          if (error) throw error;
+                                            .eq('id', q.id)
+                                            .select('id')
+                                            .maybeSingle();
+                                          if (error || !updatedRow) {
+                                            throw new Error(lastAnswerError || error?.message || 'Erro ao salvar resposta na tabela chapter_questions');
+                                          }
                                         }
                                         
                                         // Notify the student
@@ -12636,6 +12619,97 @@ export default function AdminPanel({ user }: AdminPanelProps) {
         allowUpload={true}
         onConfirm={handleExpertCropperConfirm}
       />
+
+      {showQuestionsReauthModal && createPortal(
+        <div className="fixed inset-0 z-[10000] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={handleConfirmQuestionsReauth}
+            className="w-full max-w-md bg-zinc-900 border border-white/10 rounded-3xl p-6 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-2xl bg-primary/10 border border-primary/20 flex items-center justify-center text-primary">
+                  <Lock size={18} />
+                </div>
+                <div>
+                  <h4 className="text-sm font-black uppercase tracking-wider text-white">Confirmar Sessão Admin</h4>
+                  <p className="text-xs text-gray-400">Para gravar/excluir na tabela chapter_questions</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowQuestionsReauthModal(false)}
+                className="p-2 text-gray-400 hover:text-white rounded-xl hover:bg-white/5"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            {questionsReauthError && (
+              <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/20 text-xs text-red-300">
+                {questionsReauthError}
+              </div>
+            )}
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-[11px] font-bold uppercase tracking-wider text-gray-400 mb-1">
+                  E-mail Admin
+                </label>
+                <input
+                  type="email"
+                  required
+                  value={questionsReauthEmail}
+                  onChange={(e) => setQuestionsReauthEmail(e.target.value)}
+                  className="w-full bg-black/50 border border-white/10 rounded-xl px-3.5 py-2.5 text-sm text-white outline-none focus:border-primary/50"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold uppercase tracking-wider text-gray-400 mb-1">
+                  Senha
+                </label>
+                <div className="relative">
+                  <input
+                    type={showQuestionsReauthPassword ? 'text' : 'password'}
+                    required
+                    autoFocus
+                    value={questionsReauthPassword}
+                    onChange={(e) => setQuestionsReauthPassword(e.target.value)}
+                    placeholder="Digite sua senha de administrador"
+                    className="w-full bg-black/50 border border-white/10 rounded-xl px-3.5 py-2.5 pr-10 text-sm text-white outline-none focus:border-primary/50"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowQuestionsReauthPassword(v => !v)}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-white text-xs font-bold"
+                  >
+                    {showQuestionsReauthPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowQuestionsReauthModal(false)}
+                className="px-4 py-2 rounded-xl text-xs font-bold text-gray-400 hover:text-white bg-white/5 hover:bg-white/10"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={isQuestionsReauthLoading}
+                className="px-5 py-2 rounded-xl text-xs font-black uppercase tracking-wider text-white bg-primary hover:bg-primary-hover disabled:opacity-50 flex items-center gap-2"
+              >
+                {isQuestionsReauthLoading ? <Loader2 size={14} className="animate-spin" /> : <ShieldCheck size={14} />}
+                Confirmar e Continuar
+              </button>
+            </div>
+          </form>
+        </div>,
+        document.body
+      )}
     </div>
   );
 }

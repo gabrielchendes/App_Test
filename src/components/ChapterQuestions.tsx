@@ -3,13 +3,19 @@ import { supabase } from '../lib/supabase';
 import { ChapterQuestion } from '../types/lms';
 import { useI18n } from '../contexts/I18nContext';
 import { useSettings } from '../contexts/SettingsContext';
-import { Send, User as UserIcon, Loader2, MessageSquare, ShieldCheck, CheckCircle2 } from 'lucide-react';
+import { Send, User as UserIcon, Loader2, MessageSquare, ShieldCheck, CheckCircle2, Lock, X, Eye, EyeOff } from 'lucide-react';
 import { GlowingSpinner } from './GlowingSpinner';
 import { toast } from '../lib/customToast';
 import { motion, AnimatePresence } from 'motion/react';
 import { format } from 'date-fns';
 import { ptBR, enUS, es } from 'date-fns/locale';
 import { safeFetch } from '../lib/utils';
+import {
+  ensureValidSupabaseSession,
+  getPersistedUserEmail,
+  reauthenticateSupabaseSession,
+  isRlsOrAuthError
+} from '../lib/authSession';
 
 interface ChapterQuestionsProps {
   chapterId: string;
@@ -26,6 +32,13 @@ export default function ChapterQuestions({ chapterId, userId: initialUserId, use
   const [newQuestion, setNewQuestion] = useState('');
   const [loading, setLoading] = useState(true);
   const [sending, setSending] = useState(false);
+  const [showReauthModal, setShowReauthModal] = useState(false);
+  const [reauthEmail, setReauthEmail] = useState('');
+  const [reauthPassword, setReauthPassword] = useState('');
+  const [showReauthPassword, setShowReauthPassword] = useState(false);
+  const [reauthError, setReauthError] = useState('');
+  const [isReauthenticating, setIsReauthenticating] = useState(false);
+  const [pendingQuestionText, setPendingQuestionText] = useState<string | null>(null);
   
   // Real user data from session/profile
   const [userData, setUserData] = useState({
@@ -34,19 +47,57 @@ export default function ChapterQuestions({ chapterId, userId: initialUserId, use
     avatar: initialAvatar
   });
 
+  const getPersistedStudent = () => {
+    try {
+      const raw = localStorage.getItem('mt_persistent_user');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && (parsed.id || parsed.email)) {
+          return {
+            id: parsed.id as string | undefined,
+            email: parsed.email as string | undefined,
+            name: (parsed.user_metadata?.full_name || parsed.user_metadata?.name || parsed.full_name || parsed.email?.split('@')[0]) as string | undefined,
+            avatar: (parsed.user_metadata?.avatar_url || parsed.user_metadata?.picture || parsed.avatar_url) as string | undefined
+          };
+        }
+      }
+    } catch {}
+    return null;
+  };
+
   useEffect(() => {
     async function getRealProfile() {
       try {
-        const { data } = await supabase.auth.getUser();
-        const user = data?.user;
-        if (user) {
-          const { data: profile } = await supabase.from('profiles').select('full_name, avatar_url').eq('id', user.id).maybeSingle();
-          setUserData({
-            id: user.id,
-            name: profile?.full_name || user.user_metadata?.full_name || user.email?.split('@')[0] || initialUserName || 'Aluno',
-            avatar: profile?.avatar_url || user.user_metadata?.avatar_url || initialAvatar
-          });
+        const persisted = getPersistedStudent();
+        const validSession = await ensureValidSupabaseSession();
+        const sessionUser = validSession?.user;
+        const targetUserId = sessionUser?.id || persisted?.id || initialUserId;
+
+        let profileName = '';
+        let profileAvatar = '';
+        if (targetUserId) {
+          try {
+            const { data: profile } = await supabase
+              .from('profiles')
+              .select('full_name, avatar_url')
+              .eq('id', targetUserId)
+              .maybeSingle();
+            if (profile?.full_name) profileName = profile.full_name;
+            if (profile?.avatar_url) profileAvatar = profile.avatar_url;
+          } catch {}
         }
+
+        const fallbackName =
+          (initialUserName && initialUserName !== 'Aluno' && initialUserName !== 'Você' ? initialUserName : '') ||
+          persisted?.name ||
+          initialUserName ||
+          'Aluna';
+
+        setUserData({
+          id: targetUserId,
+          name: profileName || sessionUser?.user_metadata?.full_name || sessionUser?.email?.split('@')[0] || fallbackName,
+          avatar: profileAvatar || sessionUser?.user_metadata?.avatar_url || persisted?.avatar || initialAvatar
+        });
       } catch (err) {
         console.warn('Silent note: Could not load user profile in ChapterQuestions, using props fallback', err);
       }
@@ -73,60 +124,21 @@ export default function ChapterQuestions({ chapterId, userId: initialUserId, use
 
   const fetchQuestions = async () => {
     try {
-      const [dbRes, cloudRes, deletedRes] = await Promise.allSettled([
-        supabase
-          .from('chapter_questions')
-          .select('*')
-          .eq('chapter_id', chapterId)
-          .order('created_at', { ascending: false }),
-        safeFetch(`/api/v1/admin?action=persona-questions-list&chapterId=${encodeURIComponent(chapterId)}`),
-        safeFetch('/api/v1/admin?action=deleted-questions')
-      ]);
+      const { data, error } = await supabase
+        .from('chapter_questions')
+        .select('*')
+        .eq('chapter_id', chapterId)
+        .order('created_at', { ascending: false });
 
-      let dbData: ChapterQuestion[] = [];
-      if (dbRes.status === 'fulfilled') {
-        const { data, error } = dbRes.value;
-        if (error) {
-          if (error.code === '42P01') {
-            console.warn('Questions table not found. Please run the SQL setup in SUPABASE_SETUP.md');
-          } else {
-            console.warn('Note fetching chapter_questions:', error);
-          }
-        } else if (Array.isArray(data)) {
-          dbData = data;
+      if (error) {
+        if (error.code === '42P01') {
+          console.warn('Questions table not found. Please run the SQL setup in SUPABASE_SETUP.md');
+        } else {
+          console.warn('Note fetching chapter_questions:', error);
         }
+      } else if (Array.isArray(data)) {
+        setQuestions(data);
       }
-
-      const deletedIdsSet = new Set<string>();
-      try {
-        const fromSettings = JSON.parse(settings?.custom_texts?.['deleted_question_ids'] || '[]');
-        if (Array.isArray(fromSettings)) fromSettings.forEach((id: any) => typeof id === 'string' && deletedIdsSet.add(id));
-      } catch {}
-      try {
-        const fromLocal = JSON.parse(localStorage.getItem('app_deleted_question_ids') || '[]');
-        if (Array.isArray(fromLocal)) fromLocal.forEach((id: any) => typeof id === 'string' && deletedIdsSet.add(id));
-      } catch {}
-      if (deletedRes.status === 'fulfilled' && Array.isArray(deletedRes.value)) {
-        deletedRes.value.forEach((id: any) => typeof id === 'string' && deletedIdsSet.add(id));
-      }
-
-      const mergedMap = new Map<string, ChapterQuestion>();
-      for (const q of dbData) {
-        if (q?.id) mergedMap.set(q.id, q);
-      }
-      if (cloudRes.status === 'fulfilled' && cloudRes.value?.success && Array.isArray(cloudRes.value.questions)) {
-        for (const q of cloudRes.value.questions) {
-          if (q?.id && !mergedMap.has(q.id)) {
-            mergedMap.set(q.id, q);
-          }
-        }
-      }
-
-      const activeQuestions = Array.from(mergedMap.values())
-        .filter((q: ChapterQuestion) => !deletedIdsSet.has(q.id) && q.question !== '[DELETED]')
-        .sort((a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime());
-
-      setQuestions(activeQuestions);
     } catch (error) {
       console.error('Error fetching questions:', error);
     } finally {
@@ -136,10 +148,14 @@ export default function ChapterQuestions({ chapterId, userId: initialUserId, use
 
   const notifyAdmin = async (type: 'question', content: string) => {
     try {
-      const { data: { session } } = await supabase.auth.getSession();
-      if (!session) return;
-      
-      const studentName = userData.name || session.user.user_metadata?.full_name || session.user.email?.split('@')[0] || 'Aluna';
+      const validSession = await ensureValidSupabaseSession();
+      const persisted = getPersistedStudent();
+      const studentName =
+        (userData.name && userData.name !== 'Aluno' && userData.name !== 'Você' ? userData.name : '') ||
+        validSession?.user?.user_metadata?.full_name ||
+        persisted?.name ||
+        validSession?.user?.email?.split('@')[0] ||
+        'Aluna';
       const title = '❓ Nova dúvida na Aula';
       const cleanSnippet = content.trim().substring(0, 100) + (content.length > 100 ? '...' : '');
       const body = `${studentName} perguntou: "${cleanSnippet}"`;
@@ -150,7 +166,7 @@ export default function ChapterQuestions({ chapterId, userId: initialUserId, use
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${session.access_token}`
+          ...(validSession?.access_token ? { 'Authorization': `Bearer ${validSession.access_token}` } : {})
         },
         body: JSON.stringify({
           title,
@@ -167,6 +183,103 @@ export default function ChapterQuestions({ chapterId, userId: initialUserId, use
     }
   };
 
+  const submitQuestionCore = async (questionText: string) => {
+    const validSession = await ensureValidSupabaseSession();
+    const persisted = getPersistedStudent();
+    const currentUserId = validSession?.user?.id || userData.id || persisted?.id || initialUserId;
+    const currentUserEmail = validSession?.user?.email || persisted?.email || getPersistedUserEmail();
+    const currentUserName =
+      (userData.name && userData.name !== 'Aluno' && userData.name !== 'Você' ? userData.name : '') ||
+      validSession?.user?.user_metadata?.full_name ||
+      persisted?.name ||
+      (currentUserEmail ? currentUserEmail.split('@')[0] : '') ||
+      'Aluna';
+
+    if (!currentUserId && !currentUserEmail) {
+      setPendingQuestionText(questionText);
+      setReauthEmail(currentUserEmail || 'gabrielchendes@gmail.com');
+      setReauthPassword('');
+      setReauthError('Sessão expirada. Entre com seu e-mail e senha para enviar sua dúvida.');
+      setShowReauthModal(true);
+      return;
+    }
+
+    let saved = false;
+    let lastErrorMessage = '';
+
+    // 1. Try direct authenticated Supabase insert when a live JWT session exists
+    if (validSession?.access_token && currentUserId) {
+      const { error } = await supabase.from('chapter_questions').insert({
+        chapter_id: chapterId,
+        user_id: currentUserId,
+        user_name: currentUserName,
+        user_avatar_url: userData.avatar || persisted?.avatar || null,
+        question: questionText
+      });
+
+      if (!error) {
+        saved = true;
+      } else {
+        lastErrorMessage = error.message || '';
+        console.warn('[ChapterQuestions] Direct insert fallback via backend API:', error.message);
+      }
+    }
+
+    // 2. Fallback via backend API (requires SUPABASE_SERVICE_ROLE_KEY or valid Bearer JWT)
+    if (!saved) {
+      const apiRes = await safeFetch('/api/v1/admin?action=student-question-create', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(validSession?.access_token ? { 'Authorization': `Bearer ${validSession.access_token}` } : {})
+        },
+        body: JSON.stringify({
+          chapter_id: chapterId,
+          user_id: currentUserId,
+          user_email: currentUserEmail,
+          user_name: currentUserName,
+          user_avatar_url: userData.avatar || persisted?.avatar || null,
+          question: questionText
+        })
+      });
+
+      if (apiRes?.success) {
+        saved = true;
+      } else {
+        const rawErr = apiRes?.error || lastErrorMessage || '';
+        const isPermissionBlock =
+          apiRes?.status === 403 ||
+          apiRes?.status === 401 ||
+          rawErr.includes('403') ||
+          isRlsOrAuthError(rawErr);
+
+        if (isPermissionBlock && !validSession?.access_token) {
+          setPendingQuestionText(questionText);
+          setReauthEmail(currentUserEmail || 'gabrielchendes@gmail.com');
+          setReauthPassword('');
+          setReauthError('Sua sessão no Supabase expirou neste navegador. Confirme sua senha para gravar na tabela chapter_questions.');
+          setShowReauthModal(true);
+          return;
+        }
+
+        const friendlyError = isPermissionBlock
+          ? (rawErr && !rawErr.startsWith('API Error')
+              ? rawErr
+              : 'Permissão negada ao gravar na tabela chapter_questions (RLS 42501 / SUPABASE_SERVICE_ROLE_KEY ausente).')
+          : (rawErr || 'Erro ao salvar sua dúvida na tabela chapter_questions.');
+        console.warn('[ChapterQuestions] Question save blocked:', friendlyError);
+        toast.error(friendlyError);
+        return;
+      }
+    }
+
+    toast.success(t('course.question_sent') || 'Dúvida enviada com sucesso!');
+    notifyAdmin('question', questionText).catch(err => console.warn('Notification failed:', err));
+    setNewQuestion('');
+    setPendingQuestionText(null);
+    fetchQuestions();
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const questionText = newQuestion.trim();
@@ -174,40 +287,39 @@ export default function ChapterQuestions({ chapterId, userId: initialUserId, use
 
     setSending(true);
     try {
-      const { data: { session } } = await supabase.auth.getSession();
-      if (!session) {
-        throw new Error('Sessão expirada. Por favor, saia e entre novamente.');
-      }
-      
-      const currentUserId = session.user.id;
-
-      console.log('🔎 Enviando dúvida...', { chapter_id: chapterId, user_id: currentUserId });
-      
-      const { error } = await supabase.from('chapter_questions').insert({
-        chapter_id: chapterId,
-        user_id: currentUserId,
-        user_name: userData.name,
-        user_avatar_url: userData.avatar,
-        question: questionText
-      });
-
-      if (error) {
-        console.error('[ChapterQuestions] Erro no Banco de Dados:', error);
-        throw new Error(error.message || 'Erro ao salvar sua dúvida');
-      }
-
-      toast.success(t('course.question_sent') || 'Dúvida enviada com sucesso!');
-      
-      // Notify Admin (async, don't block UI)
-      notifyAdmin('question', questionText).catch(err => console.warn('Notification failed:', err));
-      
-      setNewQuestion('');
-      fetchQuestions();
+      await submitQuestionCore(questionText);
     } catch (error: any) {
-      console.error('Error sending question:', error);
-      toast.error(error.message || 'Erro ao enviar dúvida');
+      console.warn('[ChapterQuestions] Error sending question:', error?.message || error);
+      toast.error(error?.message || 'Erro ao enviar dúvida');
     } finally {
       setSending(false);
+    }
+  };
+
+  const handleConfirmReauth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setReauthError('');
+    setIsReauthenticating(true);
+    try {
+      const { session, error } = await reauthenticateSupabaseSession(reauthEmail, reauthPassword);
+      if (error || !session?.access_token) {
+        setReauthError(error || 'Não foi possível validar suas credenciais.');
+        return;
+      }
+      setShowReauthModal(false);
+      setReauthPassword('');
+      toast.success('Sessão confirmada! Enviando sua dúvida...');
+      const textToSend = (pendingQuestionText || newQuestion).trim();
+      if (textToSend) {
+        setSending(true);
+        try {
+          await submitQuestionCore(textToSend);
+        } finally {
+          setSending(false);
+        }
+      }
+    } finally {
+      setIsReauthenticating(false);
     }
   };
 
@@ -341,6 +453,96 @@ export default function ChapterQuestions({ chapterId, userId: initialUserId, use
           ))
         )}
       </div>
+
+      {showReauthModal && (
+        <div className="fixed inset-0 z-[9999] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={handleConfirmReauth}
+            className="w-full max-w-md bg-zinc-900 border border-white/10 rounded-3xl p-6 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-2xl bg-primary/10 border border-primary/20 flex items-center justify-center text-primary">
+                  <Lock size={18} />
+                </div>
+                <div>
+                  <h4 className="text-sm font-black uppercase tracking-wider text-white">Confirmar Sessão</h4>
+                  <p className="text-xs text-gray-400">Para gravar sua dúvida em chapter_questions</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowReauthModal(false)}
+                className="p-2 text-gray-400 hover:text-white rounded-xl hover:bg-white/5"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            {reauthError && (
+              <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/20 text-xs text-red-300">
+                {reauthError}
+              </div>
+            )}
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-[11px] font-bold uppercase tracking-wider text-gray-400 mb-1">
+                  E-mail
+                </label>
+                <input
+                  type="email"
+                  required
+                  value={reauthEmail}
+                  onChange={(e) => setReauthEmail(e.target.value)}
+                  className="w-full bg-black/50 border border-white/10 rounded-xl px-3.5 py-2.5 text-sm text-white outline-none focus:border-primary/50"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold uppercase tracking-wider text-gray-400 mb-1">
+                  Senha
+                </label>
+                <div className="relative">
+                  <input
+                    type={showReauthPassword ? 'text' : 'password'}
+                    required
+                    autoFocus
+                    value={reauthPassword}
+                    onChange={(e) => setReauthPassword(e.target.value)}
+                    placeholder="Digite sua senha"
+                    className="w-full bg-black/50 border border-white/10 rounded-xl px-3.5 py-2.5 pr-10 text-sm text-white outline-none focus:border-primary/50"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowReauthPassword(v => !v)}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-white"
+                  >
+                    {showReauthPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowReauthModal(false)}
+                className="px-4 py-2 rounded-xl text-xs font-bold text-gray-400 hover:text-white bg-white/5 hover:bg-white/10"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={isReauthenticating}
+                className="px-5 py-2 rounded-xl text-xs font-black uppercase tracking-wider text-white bg-primary hover:bg-primary-hover disabled:opacity-50 flex items-center gap-2"
+              >
+                {isReauthenticating ? <Loader2 size={14} className="animate-spin" /> : <ShieldCheck size={14} />}
+                Confirmar e Enviar
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

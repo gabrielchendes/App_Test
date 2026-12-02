@@ -369,18 +369,28 @@ CREATE TABLE IF NOT EXISTS public.user_checklist_progress (
 -- Habilitar RLS para chapter_questions
 ALTER TABLE public.chapter_questions ENABLE ROW LEVEL SECURITY;
 
--- Políticas para chapter_questions
-DROP POLICY IF EXISTS "Qualquer um pode ver dúvidas" ON public.chapter_questions;
+-- Remove quaisquer políticas antigas de chapter_questions (inclusive as que consultavam auth.users)
+DO $$
+DECLARE
+    pol RECORD;
+BEGIN
+    FOR pol IN
+        SELECT policyname
+        FROM pg_policies
+        WHERE schemaname = 'public' AND tablename = 'chapter_questions'
+    LOOP
+        EXECUTE format('DROP POLICY IF EXISTS %I ON public.chapter_questions', pol.policyname);
+    END LOOP;
+END $$;
+
+-- Políticas seguras para chapter_questions (sem referenciar auth.users diretamente)
 CREATE POLICY "Qualquer um pode ver dúvidas" ON public.chapter_questions FOR SELECT USING (true);
-
-DROP POLICY IF EXISTS "Usuários autenticados podem perguntar" ON public.chapter_questions;
-CREATE POLICY "Usuários autenticados podem perguntar" ON public.chapter_questions FOR INSERT WITH CHECK (auth.uid() IS NOT NULL);
-
-DROP POLICY IF EXISTS "Admins podem gerenciar todas as dúvidas" ON public.chapter_questions;
-CREATE POLICY "Admins podem gerenciar todas as dúvidas" ON public.chapter_questions FOR ALL USING (true) WITH CHECK (true);
+CREATE POLICY "Usuários autenticados podem perguntar" ON public.chapter_questions FOR INSERT WITH CHECK (auth.uid() IS NOT NULL OR public.is_admin());
+CREATE POLICY "Admins podem atualizar dúvidas" ON public.chapter_questions FOR UPDATE USING (public.is_admin() OR auth.uid() = user_id) WITH CHECK (public.is_admin() OR auth.uid() = user_id);
+CREATE POLICY "Admins podem excluir dúvidas" ON public.chapter_questions FOR DELETE USING (public.is_admin() OR auth.uid() = user_id);
 
 GRANT ALL ON public.chapter_questions TO authenticated;
-GRANT ALL ON public.chapter_questions TO anon;
+GRANT SELECT ON public.chapter_questions TO anon;
 GRANT ALL ON public.chapter_questions TO service_role;
 
 -- Trigger para updated_at em chapter_questions
