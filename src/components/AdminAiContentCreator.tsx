@@ -291,13 +291,15 @@ export const AdminAiContentCreator: React.FC<AdminAiContentCreatorProps> = ({
 
         const { data: { session } } = await supabase.auth.getSession();
 
+        const nowIso = new Date().toISOString();
         const payload = {
           testimonial: {
             ...currentItem,
             status: 'approved',
             consent: true,
             is_read: true,
-            approved_at: new Date().toISOString()
+            created_at: nowIso,
+            approved_at: nowIso
           }
         };
 
@@ -315,8 +317,28 @@ export const AdminAiContentCreator: React.FC<AdminAiContentCreatorProps> = ({
           throw new Error(resData.error || 'Erro ao gravar depoimento no banco de dados.');
         }
 
+        const savedTestimonial = resData.item || payload.testimonial;
+        try {
+          const localCache = JSON.parse(localStorage.getItem('app_testimonials_cache') || '[]');
+          const nextCache = Array.isArray(localCache)
+            ? [savedTestimonial, ...localCache.filter((t: any) => t && t.id !== savedTestimonial.id)]
+            : [savedTestimonial];
+          localStorage.setItem('app_testimonials_cache', JSON.stringify(nextCache));
+
+          const storedOrder = localStorage.getItem('app_testimonials_order');
+          if (storedOrder) {
+            const orderArr = JSON.parse(storedOrder);
+            if (Array.isArray(orderArr)) {
+              localStorage.setItem(
+                'app_testimonials_order',
+                JSON.stringify([savedTestimonial.id, ...orderArr.filter((id: string) => id !== savedTestimonial.id)])
+              );
+            }
+          }
+        } catch {}
+
         const newHistoryItem: PublishedHistoryItem = {
-          id: currentItem.id,
+          id: savedTestimonial.id || currentItem.id,
           type: 'testimonial',
           title: currentItem.headline,
           author: currentItem.user_name,
@@ -339,71 +361,77 @@ export const AdminAiContentCreator: React.FC<AdminAiContentCreatorProps> = ({
         const nowTimestamp = new Date().toISOString();
         const validComments = currentThread.comments.filter(c => c.content.trim());
 
-        // 1. Direct Supabase insert (satisfies RLS auth.uid() = user_id using current session)
         let createdPostId: string | null = null;
         let postInsertError: any = null;
 
-        try {
-          const { data: postRow, error: postErr } = await supabase
-            .from('community_posts')
-            .insert({
-              user_id: activeUserId,
-              user_email: activeUserEmail,
-              user_name: currentThread.post.user_name,
-              user_avatar_url: currentThread.post.user_avatar_url,
-              content: currentThread.post.content,
-              comments_count: validComments.length,
-              likes_count: 0,
-              created_at: nowTimestamp
-            })
-            .select()
-            .single();
+        // Only try direct Supabase insert if an authenticated session token is present
+        if (session?.access_token) {
+          try {
+            const { data: postRow, error: postErr } = await supabase
+              .from('community_posts')
+              .insert({
+                user_id: activeUserId,
+                user_email: activeUserEmail,
+                user_name: currentThread.post.user_name,
+                user_avatar_url: currentThread.post.user_avatar_url,
+                content: currentThread.post.content,
+                comments_count: validComments.length,
+                likes_count: 0,
+                created_at: nowTimestamp
+              })
+              .select()
+              .single();
 
-          if (!postErr && postRow?.id) {
-            createdPostId = postRow.id;
-            console.log('[AI Content Creator] Direct insert community_posts succeeded:', createdPostId);
-          } else if (postErr) {
-            postInsertError = postErr;
-            console.warn('[AI Content Creator] Direct insert community_posts warning:', postErr);
+            if (!postErr && postRow?.id) {
+              createdPostId = postRow.id;
+              console.log('[AI Content Creator] Direct insert community_posts succeeded:', createdPostId);
+            } else if (postErr) {
+              postInsertError = postErr;
+              console.warn('[AI Content Creator] Direct insert community_posts warning:', postErr);
+            }
+          } catch (dirErr) {
+            postInsertError = dirErr;
           }
-        } catch (dirErr) {
-          postInsertError = dirErr;
         }
 
-        // 2. Always persist through backend API to ensure fallback and cross-session delivery
-        try {
-          const postRes = await fetch('/api/v1/community?action=create-post', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'Authorization': session?.access_token ? `Bearer ${session.access_token}` : ''
-            },
-            body: JSON.stringify({
-              id: createdPostId || undefined,
-              user_id: activeUserId,
-              user_email: activeUserEmail,
-              user_name: currentThread.post.user_name,
-              user_avatar_url: currentThread.post.user_avatar_url,
-              content: currentThread.post.content,
-              comments_count: validComments.length,
-              likes_count: 0,
-              created_at: nowTimestamp
-            })
-          });
+        // Persist via backend API if direct insert was skipped or blocked
+        if (!createdPostId) {
+          try {
+            const postRes = await fetch('/api/v1/community?action=create-post', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                ...(session?.access_token ? { 'Authorization': `Bearer ${session.access_token}` } : {}),
+                ...(activeUserEmail ? { 'X-Admin-Email': activeUserEmail } : {})
+              },
+              body: JSON.stringify({
+                user_id: activeUserId,
+                user_email: activeUserEmail,
+                user_name: currentThread.post.user_name,
+                user_avatar_url: currentThread.post.user_avatar_url,
+                content: currentThread.post.content,
+                comments_count: validComments.length,
+                likes_count: 0,
+                created_at: nowTimestamp
+              })
+            });
 
-          const postData = await postRes.json();
-          if (!createdPostId && postData.success && postData.post?.id) {
-            createdPostId = postData.post.id;
+            const postData = await postRes.json();
+            if (postData.success && postData.post?.id) {
+              createdPostId = postData.post.id;
+            } else if (postData?.error) {
+              postInsertError = new Error(postData.error);
+            }
+          } catch (apiErr) {
+            console.warn('[AI Content Creator] API create-post error:', apiErr);
           }
-        } catch (apiErr) {
-          console.warn('[AI Content Creator] API create-post error:', apiErr);
         }
 
         if (!createdPostId) {
           throw new Error(postInsertError?.message || 'Falha ao gerar registro do post no banco de dados.');
         }
 
-        // 3. Insert comments directly and sync to backend API
+        // 3. Insert comments directly if authenticated, otherwise via backend API
         let commentsPublished = 0;
 
         for (let i = 0; i < validComments.length; i++) {
@@ -411,50 +439,54 @@ export const AdminAiContentCreator: React.FC<AdminAiContentCreatorProps> = ({
           const commentTimestamp = new Date(Date.now() + (i + 1) * 2000).toISOString();
           let commentId: string | null = null;
 
-          try {
-            const { data: cRow, error: cErr } = await supabase
-              .from('post_comments')
-              .insert({
-                post_id: createdPostId,
-                user_id: activeUserId,
-                user_name: comment.user_name,
-                user_avatar_url: comment.user_avatar_url,
-                content: comment.content,
-                created_at: commentTimestamp
-              })
-              .select()
-              .single();
+          if (session?.access_token) {
+            try {
+              const { data: cRow, error: cErr } = await supabase
+                .from('post_comments')
+                .insert({
+                  post_id: createdPostId,
+                  user_id: activeUserId,
+                  user_name: comment.user_name,
+                  user_avatar_url: comment.user_avatar_url,
+                  content: comment.content,
+                  created_at: commentTimestamp
+                })
+                .select()
+                .single();
 
-            if (!cErr && cRow) {
-              commentId = cRow.id;
-              commentsPublished++;
+              if (!cErr && cRow) {
+                commentId = cRow.id;
+                commentsPublished++;
+              }
+            } catch (commDirErr) {
+              console.warn('[AI Content Creator] Direct comment insert note:', commDirErr);
             }
-          } catch (commDirErr) {
-            console.warn('[AI Content Creator] Direct comment insert note:', commDirErr);
           }
 
-          try {
-            await fetch('/api/v1/community?action=create-comment', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'Authorization': session?.access_token ? `Bearer ${session.access_token}` : ''
-              },
-              body: JSON.stringify({
-                id: commentId || undefined,
-                postId: createdPostId,
-                user_id: activeUserId,
-                user_name: comment.user_name,
-                user_avatar_url: comment.user_avatar_url,
-                content: comment.content,
-                created_at: commentTimestamp
-              })
-            });
-            if (!commentId) {
-              commentsPublished++;
+          if (!commentId) {
+            try {
+              const commRes = await fetch('/api/v1/community?action=create-comment', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  ...(session?.access_token ? { 'Authorization': `Bearer ${session.access_token}` } : {}),
+                  ...(activeUserEmail ? { 'X-Admin-Email': activeUserEmail } : {})
+                },
+                body: JSON.stringify({
+                  postId: createdPostId,
+                  user_id: activeUserId,
+                  user_name: comment.user_name,
+                  user_avatar_url: comment.user_avatar_url,
+                  content: comment.content,
+                  created_at: commentTimestamp
+                })
+              });
+              if (commRes.ok) {
+                commentsPublished++;
+              }
+            } catch (commErr) {
+              console.warn('[AI Content Creator] API comment insert error:', commErr);
             }
-          } catch (commErr) {
-            console.warn('[AI Content Creator] API comment insert error:', commErr);
           }
         }
 

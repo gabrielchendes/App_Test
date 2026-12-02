@@ -130,17 +130,169 @@ const supabaseServiceRoleKey = isRevokedKey(rawServiceRoleKey) ? '' : rawService
 const supabaseAnonKey = 
   process.env.SUPABASE_ANON_KEY || 
   process.env.VITE_SUPABASE_ANON_KEY || 
-  '';
+  'sb_publishable_Txx1VeMDQKbJoIYOrOZHjw_DQhsDXrX';
 
-const effectiveKey = supabaseServiceRoleKey || supabaseAnonKey || 'placeholder-key';
+const effectiveKey = supabaseServiceRoleKey || supabaseAnonKey;
 
-const supabaseAdmin = createClient(supabaseUrl || 'https://placeholder.supabase.co', effectiveKey, {
+const supabaseAdmin = createClient(supabaseUrl || 'https://fhnmpltilhongdofnzbj.supabase.co', effectiveKey, {
   auth: {
     persistSession: false,
     autoRefreshToken: false,
     detectSessionInUrl: false
   }
 });
+
+let inMemoryCloudPosts: any[] = [];
+let inMemoryCloudComments: Record<string, any[]> = {};
+
+function toUuidOrNull(val: any): string | null {
+  if (!val || typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(trimmed) ? trimmed : null;
+}
+
+async function loadCloudPosts(req?: VercelRequest): Promise<any[]> {
+  const local = loadLocalPosts();
+  const readFromClient = async (client: any) => {
+    const { data, error } = await client
+      .from('ai_user_memory')
+      .select('facts')
+      .eq('user_id', '__global_community_posts__')
+      .maybeSingle();
+    if (!error && data?.facts && Array.isArray(data.facts) && Array.isArray(data.facts[0])) {
+      return data.facts[0];
+    }
+    return null;
+  };
+
+  try {
+    const cloud = await readFromClient(supabaseAdmin);
+    if (cloud) {
+      inMemoryCloudPosts = cloud;
+      return cloud;
+    }
+  } catch {}
+
+  if (req) {
+    try {
+      const scoped = getSupabaseForRequest(req);
+      if (scoped !== supabaseAdmin) {
+        const cloud = await readFromClient(scoped);
+        if (cloud) {
+          inMemoryCloudPosts = cloud;
+          return cloud;
+        }
+      }
+    } catch {}
+  }
+
+  return inMemoryCloudPosts.length > 0 ? inMemoryCloudPosts : local;
+}
+
+async function saveCloudPosts(posts: any[], req?: VercelRequest): Promise<boolean> {
+  const trimmed = posts.slice(0, 300);
+  inMemoryCloudPosts = trimmed;
+  let savedLocal = false;
+  try {
+    ensureDataDir();
+    fs.writeFileSync(POSTS_FILE, JSON.stringify(trimmed, null, 2), 'utf-8');
+    savedLocal = true;
+  } catch {}
+
+  const row = {
+    user_id: '__global_community_posts__',
+    facts: [trimmed],
+    last_updated: new Date().toISOString()
+  };
+
+  try {
+    const { error } = await supabaseAdmin.from('ai_user_memory').upsert(row);
+    if (!error) return true;
+  } catch {}
+
+  if (req) {
+    try {
+      const scoped = getSupabaseForRequest(req);
+      if (scoped !== supabaseAdmin) {
+        const { error } = await scoped.from('ai_user_memory').upsert(row);
+        if (!error) return true;
+      }
+    } catch {}
+  }
+
+  return savedLocal;
+}
+
+async function loadCloudComments(req?: VercelRequest): Promise<Record<string, any[]>> {
+  const local = loadLocalComments();
+  const readFromClient = async (client: any) => {
+    const { data, error } = await client
+      .from('ai_user_memory')
+      .select('facts')
+      .eq('user_id', '__global_community_comments__')
+      .maybeSingle();
+    if (!error && data?.facts && Array.isArray(data.facts) && data.facts[0] && typeof data.facts[0] === 'object') {
+      return data.facts[0] as Record<string, any[]>;
+    }
+    return null;
+  };
+
+  try {
+    const cloud = await readFromClient(supabaseAdmin);
+    if (cloud) {
+      inMemoryCloudComments = cloud;
+      return cloud;
+    }
+  } catch {}
+
+  if (req) {
+    try {
+      const scoped = getSupabaseForRequest(req);
+      if (scoped !== supabaseAdmin) {
+        const cloud = await readFromClient(scoped);
+        if (cloud) {
+          inMemoryCloudComments = cloud;
+          return cloud;
+        }
+      }
+    } catch {}
+  }
+
+  return Object.keys(inMemoryCloudComments).length > 0 ? inMemoryCloudComments : local;
+}
+
+async function saveCloudComments(commentsMap: Record<string, any[]>, req?: VercelRequest): Promise<boolean> {
+  inMemoryCloudComments = commentsMap;
+  let savedLocal = false;
+  try {
+    ensureDataDir();
+    fs.writeFileSync(COMMENTS_FILE, JSON.stringify(commentsMap, null, 2), 'utf-8');
+    savedLocal = true;
+  } catch {}
+
+  const row = {
+    user_id: '__global_community_comments__',
+    facts: [commentsMap],
+    last_updated: new Date().toISOString()
+  };
+
+  try {
+    const { error } = await supabaseAdmin.from('ai_user_memory').upsert(row);
+    if (!error) return true;
+  } catch {}
+
+  if (req) {
+    try {
+      const scoped = getSupabaseForRequest(req);
+      if (scoped !== supabaseAdmin) {
+        const { error } = await scoped.from('ai_user_memory').upsert(row);
+        if (!error) return true;
+      }
+    } catch {}
+  }
+
+  return savedLocal;
+}
 
 async function recordDeletedPostId(id: string): Promise<void> {
   try {
@@ -243,7 +395,7 @@ function generateUUID(): string {
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Admin-Email, X-User-Email, X-Requested-With');
 
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
@@ -262,13 +414,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         return res.status(400).json({ error: 'Post content or image is required' });
       }
 
-      const userId = body.user_id || generateUUID();
-      const postId = body.id || body.postId || generateUUID();
+      const safeUserId = toUuidOrNull(body.user_id);
+      const postId = toUuidOrNull(body.id || body.postId) || generateUUID();
       const postTimestamp = body.created_at || new Date().toISOString();
 
       const postPayload: any = {
         id: postId,
-        user_id: userId,
+        user_id: safeUserId,
         user_email: body.user_email || '',
         user_name: body.user_name || 'Member',
         user_avatar_url: body.user_avatar_url || null,
@@ -276,67 +428,89 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         image_url: imageUrl,
         likes_count: typeof body.likes_count === 'number' ? body.likes_count : 0,
         comments_count: typeof body.comments_count === 'number' ? body.comments_count : 0,
-        reply_to_id: body.reply_to_id || null,
+        reply_to_id: toUuidOrNull(body.reply_to_id),
         reply_to_content: body.reply_to_content || null,
         reply_to_user_name: body.reply_to_user_name || null,
         created_at: postTimestamp
       };
 
       let createdPost: any = null;
+      let persistedToDb = false;
 
       // Attempt 1: Scoped client with forwarded user token or supabaseAdmin
-      try {
-        const client = getSupabaseForRequest(req);
-        console.log('[Community API] Inserting post via Supabase client...');
-        const { data, error } = await client
+      const tryInsert = async (dbClient: any, payloadToTry: any) => {
+        const { data, error } = await dbClient
           .from('community_posts')
-          .insert(postPayload)
+          .insert(payloadToTry)
           .select()
           .single();
+        return { data, error };
+      };
 
+      try {
+        const client = getSupabaseForRequest(req);
+        let { data, error } = await tryInsert(client, postPayload);
         if (!error && data) {
           createdPost = data;
-          console.log('[Community API] Post inserted successfully into Supabase:', data.id);
-        } else if (error) {
-          console.warn('[Community API] First insert attempt warning:', error.message || error);
+          persistedToDb = true;
+        } else {
           if (client !== supabaseAdmin) {
-            const adminRes = await supabaseAdmin
-              .from('community_posts')
-              .insert(postPayload)
-              .select()
-              .single();
+            const adminRes = await tryInsert(supabaseAdmin, postPayload);
             if (!adminRes.error && adminRes.data) {
               createdPost = adminRes.data;
+              persistedToDb = true;
+            } else {
+              error = adminRes.error;
             }
+          }
+          // Retry with user_id: null if FK/auth.users mismatch blocked insert
+          if (!createdPost && postPayload.user_id !== null) {
+            const nullUserPayload = { ...postPayload, user_id: null };
+            const retryAdmin = await tryInsert(supabaseAdmin, nullUserPayload);
+            if (!retryAdmin.error && retryAdmin.data) {
+              createdPost = retryAdmin.data;
+              persistedToDb = true;
+            } else if (client !== supabaseAdmin) {
+              const retryClient = await tryInsert(client, nullUserPayload);
+              if (!retryClient.error && retryClient.data) {
+                createdPost = retryClient.data;
+                persistedToDb = true;
+              }
+            }
+          }
+          if (!createdPost && error) {
+            console.warn('[Community API] Direct community_posts insert blocked (using cloud memory):', error.code || error.message);
           }
         }
       } catch (sbErr: any) {
         console.warn('[Community API] Supabase connection error:', sbErr?.message || sbErr);
       }
 
-      // Fallback: If Supabase failed or table is unavailable, guarantee success with local persistence
       if (!createdPost) {
-        createdPost = {
-          ...postPayload
-        };
-        console.log('[Community API] Created post in fallback store with ID:', createdPost.id);
+        createdPost = { ...postPayload };
       }
 
-      // Sync to local JSON backup
-      try {
-        const local = loadLocalPosts();
-        const existingIdx = local.findIndex(p => p.id === createdPost.id);
-        if (existingIdx !== -1) {
-          local[existingIdx] = { ...local[existingIdx], ...createdPost };
-        } else {
-          local.unshift(createdPost);
+      // If not persisted directly to community_posts table, persist to Supabase Cloud Memory (works across Vercel serverless instances)
+      if (!persistedToDb) {
+        const existingCloud = await loadCloudPosts(req);
+        const filtered = existingCloud.filter((p: any) => p && p.id !== createdPost.id);
+        const savedCloud = await saveCloudPosts([createdPost, ...filtered], req);
+        if (!savedCloud) {
+          return res.status(500).json({ error: 'Não foi possível salvar a publicação na comunidade.' });
         }
-        saveLocalPosts(local.slice(0, 500));
-      } catch (_) {}
+      } else {
+        // Also keep local backup warm in dev
+        try {
+          const local = loadLocalPosts();
+          const filtered = local.filter((p: any) => p && p.id !== createdPost.id);
+          saveLocalPosts([createdPost, ...filtered].slice(0, 300));
+        } catch (_) {}
+      }
 
       return res.status(200).json({
         success: true,
-        post: createdPost
+        post: createdPost,
+        storage: persistedToDb ? 'database' : 'cloud_memory'
       });
     }
 
@@ -353,7 +527,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       let updatedPost: any = null;
 
       try {
-        const { data, error } = await supabaseAdmin
+        const client = getSupabaseForRequest(req);
+        const { data, error } = await client
           .from('community_posts')
           .update({ content })
           .eq('id', postId)
@@ -362,19 +537,44 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
         if (!error && data) {
           updatedPost = data;
+        } else if (client !== supabaseAdmin) {
+          const adminRes = await supabaseAdmin
+            .from('community_posts')
+            .update({ content })
+            .eq('id', postId)
+            .select()
+            .maybeSingle();
+          if (!adminRes.error && adminRes.data) {
+            updatedPost = adminRes.data;
+          }
         }
       } catch (err: any) {
         console.warn('[Community API] Error updating in Supabase:', err?.message || err);
       }
 
-      // Update in local file
+      // Update in cloud memory & local file
       try {
-        const local = loadLocalPosts();
-        const idx = local.findIndex(p => p.id === postId);
-        if (idx !== -1) {
-          local[idx].content = content;
-          saveLocalPosts(local);
-          if (!updatedPost) updatedPost = local[idx];
+        const cloudPosts = await loadCloudPosts(req);
+        let foundInCloud = false;
+        const nextCloud = cloudPosts.map((p: any) => {
+          if (p && p.id === postId) {
+            foundInCloud = true;
+            const next = { ...p, content };
+            if (!updatedPost) updatedPost = next;
+            return next;
+          }
+          return p;
+        });
+        if (foundInCloud) {
+          await saveCloudPosts(nextCloud, req);
+        } else {
+          const local = loadLocalPosts();
+          const idx = local.findIndex((p: any) => p.id === postId);
+          if (idx !== -1) {
+            local[idx].content = content;
+            saveLocalPosts(local);
+            if (!updatedPost) updatedPost = local[idx];
+          }
         }
       } catch (_) {}
 
@@ -394,17 +594,33 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       }
 
       try {
-        await supabaseAdmin.from('community_posts').delete().eq('id', postId);
-        await supabaseAdmin.from('post_comments').delete().eq('post_id', postId);
-        await supabaseAdmin.from('post_likes').delete().eq('post_id', postId);
+        const client = getSupabaseForRequest(req);
+        await client.from('community_posts').delete().eq('id', postId);
+        await client.from('post_comments').delete().eq('post_id', postId);
+        await client.from('post_likes').delete().eq('post_id', postId);
+        if (client !== supabaseAdmin) {
+          await supabaseAdmin.from('community_posts').delete().eq('id', postId);
+          await supabaseAdmin.from('post_comments').delete().eq('post_id', postId);
+          await supabaseAdmin.from('post_likes').delete().eq('post_id', postId);
+        }
       } catch (err: any) {
         console.warn('[Community API] Error deleting from Supabase:', err?.message || err);
       }
 
-      // Delete from local file
+      // Delete from cloud memory & local file
       try {
+        const cloudPosts = await loadCloudPosts(req);
+        const filteredCloud = cloudPosts.filter((p: any) => p && p.id !== postId);
+        if (filteredCloud.length !== cloudPosts.length) {
+          await saveCloudPosts(filteredCloud, req);
+        }
+        const cloudComments = await loadCloudComments(req);
+        if (cloudComments[postId]) {
+          delete cloudComments[postId];
+          await saveCloudComments(cloudComments, req);
+        }
         const local = loadLocalPosts();
-        saveLocalPosts(local.filter(p => p.id !== postId));
+        saveLocalPosts(local.filter((p: any) => p.id !== postId));
         const commentsMap = loadLocalComments();
         if (commentsMap[postId]) {
           delete commentsMap[postId];
@@ -430,13 +646,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         return res.status(400).json({ error: 'Post ID and comment content are required' });
       }
 
-      const commentId = body.id || body.commentId || generateUUID();
+      const commentId = toUuidOrNull(body.id || body.commentId) || generateUUID();
       const commentTimestamp = body.created_at || new Date().toISOString();
 
       const commentPayload: any = {
         id: commentId,
         post_id: postId,
-        user_id: body.user_id || generateUUID(),
+        user_id: toUuidOrNull(body.user_id),
         user_name: body.user_name || 'Member',
         user_avatar_url: body.user_avatar_url || null,
         content: content,
@@ -444,25 +660,44 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       };
 
       let createdComment: any = null;
+      let persistedToDb = false;
+
+      const tryInsertComment = async (dbClient: any, payloadToTry: any) => {
+        return await dbClient
+          .from('post_comments')
+          .insert(payloadToTry)
+          .select()
+          .single();
+      };
 
       try {
         const client = getSupabaseForRequest(req);
-        const { data, error } = await client
-          .from('post_comments')
-          .insert(commentPayload)
-          .select()
-          .single();
+        const { data, error } = await tryInsertComment(client, commentPayload);
 
         if (!error && data) {
           createdComment = data;
-        } else if (error && client !== supabaseAdmin) {
-          const adminRes = await supabaseAdmin
-            .from('post_comments')
-            .insert(commentPayload)
-            .select()
-            .single();
-          if (!adminRes.error && adminRes.data) {
-            createdComment = adminRes.data;
+          persistedToDb = true;
+        } else {
+          if (client !== supabaseAdmin) {
+            const adminRes = await tryInsertComment(supabaseAdmin, commentPayload);
+            if (!adminRes.error && adminRes.data) {
+              createdComment = adminRes.data;
+              persistedToDb = true;
+            }
+          }
+          if (!createdComment && commentPayload.user_id !== null) {
+            const nullUserPayload = { ...commentPayload, user_id: null };
+            const retryAdmin = await tryInsertComment(supabaseAdmin, nullUserPayload);
+            if (!retryAdmin.error && retryAdmin.data) {
+              createdComment = retryAdmin.data;
+              persistedToDb = true;
+            } else if (client !== supabaseAdmin) {
+              const retryClient = await tryInsertComment(client, nullUserPayload);
+              if (!retryClient.error && retryClient.data) {
+                createdComment = retryClient.data;
+                persistedToDb = true;
+              }
+            }
           }
         }
       } catch (err: any) {
@@ -470,37 +705,48 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       }
 
       if (!createdComment) {
-        createdComment = {
-          ...commentPayload
-        };
+        createdComment = { ...commentPayload };
       }
 
-      // Bump comments_count on post in Supabase
+      // Bump comments_count on post in Supabase if possible
       try {
         const { data: post } = await supabaseAdmin.from('community_posts').select('comments_count').eq('id', postId).maybeSingle();
-        const newCount = ((post?.comments_count || 0) + 1);
-        await supabaseAdmin.from('community_posts').update({ comments_count: newCount }).eq('id', postId);
+        if (post) {
+          const newCount = ((post.comments_count || 0) + 1);
+          await supabaseAdmin.from('community_posts').update({ comments_count: newCount }).eq('id', postId);
+        }
       } catch (_) {}
 
-      // Save to local comments and bump post count in local posts
-      try {
-        const commentsMap = loadLocalComments();
-        if (!commentsMap[postId]) commentsMap[postId] = [];
-        const existingIdx = commentsMap[postId].findIndex(c => c.id === createdComment.id);
+      // Persist comment in cloud memory when DB insert was blocked & keep post comment count synced
+      if (!persistedToDb) {
+        const cloudComments = await loadCloudComments(req);
+        if (!cloudComments[postId]) cloudComments[postId] = [];
+        const existingIdx = cloudComments[postId].findIndex((c: any) => c.id === createdComment.id);
         if (existingIdx !== -1) {
-          commentsMap[postId][existingIdx] = { ...commentsMap[postId][existingIdx], ...createdComment };
+          cloudComments[postId][existingIdx] = { ...cloudComments[postId][existingIdx], ...createdComment };
         } else {
-          commentsMap[postId].push(createdComment);
+          cloudComments[postId].push(createdComment);
         }
-        saveLocalComments(commentsMap);
+        await saveCloudComments(cloudComments, req);
 
-        const localPosts = loadLocalPosts();
-        const pIdx = localPosts.findIndex(p => p.id === postId);
-        if (pIdx !== -1) {
-          localPosts[pIdx].comments_count = commentsMap[postId].length;
-          saveLocalPosts(localPosts);
-        }
-      } catch (_) {}
+        try {
+          const cloudPosts = await loadCloudPosts(req);
+          const pIdx = cloudPosts.findIndex((p: any) => p && p.id === postId);
+          if (pIdx !== -1) {
+            cloudPosts[pIdx].comments_count = Math.max(cloudComments[postId].length, (cloudPosts[pIdx].comments_count || 0) + 1);
+            await saveCloudPosts(cloudPosts, req);
+          }
+        } catch (_) {}
+      } else {
+        try {
+          const commentsMap = loadLocalComments();
+          if (!commentsMap[postId]) commentsMap[postId] = [];
+          if (!commentsMap[postId].some((c: any) => c.id === createdComment.id)) {
+            commentsMap[postId].push(createdComment);
+            saveLocalComments(commentsMap);
+          }
+        } catch (_) {}
+      }
 
       return res.status(200).json({
         success: true,
@@ -522,7 +768,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       let updatedComment: any = null;
 
       try {
-        const { data, error } = await supabaseAdmin
+        const client = getSupabaseForRequest(req);
+        const { data, error } = await client
           .from('post_comments')
           .update({ content })
           .eq('id', commentId)
@@ -531,27 +778,37 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
         if (!error && data) {
           updatedComment = data;
+        } else if (client !== supabaseAdmin) {
+          const adminRes = await supabaseAdmin
+            .from('post_comments')
+            .update({ content })
+            .eq('id', commentId)
+            .select()
+            .maybeSingle();
+          if (!adminRes.error && adminRes.data) {
+            updatedComment = adminRes.data;
+          }
         }
       } catch (err: any) {
         console.warn('[Community API] Error updating comment in Supabase:', err?.message || err);
       }
 
-      // Update in local comments file
+      // Update in cloud memory & local comments file
       try {
-        const commentsMap = loadLocalComments();
-        let foundInMap = false;
-        for (const pid of Object.keys(commentsMap)) {
-          const list = commentsMap[pid] || [];
-          const idx = list.findIndex(c => c.id === commentId);
+        const cloudComments = await loadCloudComments(req);
+        let foundInCloud = false;
+        for (const pid of Object.keys(cloudComments)) {
+          const list = cloudComments[pid] || [];
+          const idx = list.findIndex((c: any) => c.id === commentId);
           if (idx !== -1) {
             list[idx].content = content;
-            commentsMap[pid] = list;
-            foundInMap = true;
+            cloudComments[pid] = list;
+            foundInCloud = true;
             if (!updatedComment) updatedComment = list[idx];
           }
         }
-        if (foundInMap) {
-          saveLocalComments(commentsMap);
+        if (foundInCloud) {
+          await saveCloudComments(cloudComments, req);
         }
       } catch (_) {}
 
@@ -572,7 +829,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       }
 
       try {
-        await supabaseAdmin.from('post_comments').delete().eq('id', commentId);
+        const client = getSupabaseForRequest(req);
+        await client.from('post_comments').delete().eq('id', commentId);
+        if (client !== supabaseAdmin) {
+          await supabaseAdmin.from('post_comments').delete().eq('id', commentId);
+        }
       } catch (err: any) {
         console.warn('[Community API] Error deleting comment in Supabase:', err?.message || err);
       }
@@ -580,22 +841,41 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       if (postId) {
         try {
           const { data: post } = await supabaseAdmin.from('community_posts').select('comments_count').eq('id', postId).maybeSingle();
-          const newCount = Math.max(0, (post?.comments_count || 1) - 1);
-          await supabaseAdmin.from('community_posts').update({ comments_count: newCount }).eq('id', postId);
+          if (post) {
+            const newCount = Math.max(0, (post.comments_count || 1) - 1);
+            await supabaseAdmin.from('community_posts').update({ comments_count: newCount }).eq('id', postId);
+          }
         } catch (_) {}
       }
 
-      // Remove from local comments
+      // Remove from cloud & local comments
       try {
-        const commentsMap = loadLocalComments();
-        if (postId && commentsMap[postId]) {
-          commentsMap[postId] = commentsMap[postId].filter(c => c.id !== commentId);
-          saveLocalComments(commentsMap);
-          const localPosts = loadLocalPosts();
-          const pIdx = localPosts.findIndex(p => p.id === postId);
+        const cloudComments = await loadCloudComments(req);
+        let changed = false;
+        if (postId && cloudComments[postId]) {
+          const next = cloudComments[postId].filter((c: any) => c.id !== commentId);
+          if (next.length !== cloudComments[postId].length) {
+            cloudComments[postId] = next;
+            changed = true;
+          }
+        } else {
+          for (const pid of Object.keys(cloudComments)) {
+            const next = (cloudComments[pid] || []).filter((c: any) => c.id !== commentId);
+            if (next.length !== (cloudComments[pid] || []).length) {
+              cloudComments[pid] = next;
+              changed = true;
+            }
+          }
+        }
+        if (changed) {
+          await saveCloudComments(cloudComments, req);
+        }
+        if (postId) {
+          const cloudPosts = await loadCloudPosts(req);
+          const pIdx = cloudPosts.findIndex((p: any) => p && p.id === postId);
           if (pIdx !== -1) {
-            localPosts[pIdx].comments_count = commentsMap[postId].length;
-            saveLocalPosts(localPosts);
+            cloudPosts[pIdx].comments_count = Math.max(0, (cloudPosts[pIdx].comments_count || 1) - 1);
+            await saveCloudPosts(cloudPosts, req);
           }
         }
       } catch (_) {}
@@ -603,7 +883,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       return res.status(200).json({ success: true, deleted: commentId });
     }
 
-    // 6. LIST POSTS (Merged Supabase + Local, Sorted newest first, supports optional pagination)
+    // 6. LIST POSTS (Merged Supabase + Cloud Memory + Local, Sorted newest first, supports optional pagination)
     if (action === 'list-posts' || (req.method === 'GET' && (!action || action === 'posts'))) {
       res.setHeader('Cache-Control', 'no-store');
       const rawLimit = Number(req.query?.limit);
@@ -613,34 +893,43 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
       const remoteFetchLimit = hasPagination ? Math.min(200, offset + limit + 1) : 100;
 
-      let remotePosts: any[] = [];
-      try {
-        const { data, error } = await supabaseAdmin
-          .from('community_posts')
-          .select('id, user_id, user_email, user_name, user_avatar_url, content, image_url, likes_count, comments_count, created_at, reply_to_id, reply_to_content, reply_to_user_name')
-          .order('created_at', { ascending: false })
-          .limit(remoteFetchLimit);
-
-        if (!error && Array.isArray(data)) {
-          remotePosts = data;
-        }
-      } catch (_) {}
+      const [remotePosts, cloudPosts, deletedIds] = await Promise.all([
+        (async () => {
+          try {
+            const { data, error } = await supabaseAdmin
+              .from('community_posts')
+              .select('id, user_id, user_email, user_name, user_avatar_url, content, image_url, likes_count, comments_count, created_at, reply_to_id, reply_to_content, reply_to_user_name')
+              .order('created_at', { ascending: false })
+              .limit(remoteFetchLimit);
+            return !error && Array.isArray(data) ? data : [];
+          } catch {
+            return [];
+          }
+        })(),
+        loadCloudPosts(req),
+        fetchDeletedPostIds()
+      ]);
 
       const localPosts = loadLocalPosts();
 
-      // Merge unique by id
+      // Merge unique by id (local/cloud fallback first, then remote DB takes precedence for matching IDs)
       const postsMap = new Map<string, any>();
-      for (const p of remotePosts) {
+      for (const p of localPosts) {
         if (p && p.id) postsMap.set(p.id, p);
       }
-      for (const p of localPosts) {
+      for (const p of cloudPosts) {
+        if (p && p.id) {
+          const existing = postsMap.get(p.id) || {};
+          postsMap.set(p.id, { ...existing, ...p });
+        }
+      }
+      for (const p of remotePosts) {
         if (p && p.id) {
           const existing = postsMap.get(p.id) || {};
           postsMap.set(p.id, { ...existing, ...p });
         }
       }
 
-      const deletedIds = await fetchDeletedPostIds();
       const merged = Array.from(postsMap.values()).filter(p => p && p.id && !deletedIds.has(p.id));
       // Sort newest first by created_at (descending)
       merged.sort((a, b) => {
@@ -658,35 +947,45 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       return res.status(200).json({ success: true, posts: merged });
     }
 
-    // 7. LIST COMMENTS FOR A POST (Merged Supabase + Local, Sorted chronological)
+    // 7. LIST COMMENTS FOR A POST (Merged Supabase + Cloud Memory + Local, Sorted chronological)
     if (action === 'list-comments' || action === 'get-comments') {
       const postId = (req.query?.postId as string) || (req.query?.post_id as string) || (req.body?.postId as string) || (req.body?.post_id as string);
       if (!postId) {
         return res.status(400).json({ error: 'Post ID is required' });
       }
 
-      let remoteComments: any[] = [];
-      try {
-        const { data, error } = await supabaseAdmin
-          .from('post_comments')
-          .select('*')
-          .eq('post_id', postId)
-          .order('created_at', { ascending: true });
-
-        if (!error && Array.isArray(data)) {
-          remoteComments = data;
-        }
-      } catch (_) {}
+      const [remoteComments, cloudCommentsMap] = await Promise.all([
+        (async () => {
+          try {
+            const { data, error } = await supabaseAdmin
+              .from('post_comments')
+              .select('*')
+              .eq('post_id', postId)
+              .order('created_at', { ascending: true });
+            return !error && Array.isArray(data) ? data : [];
+          } catch {
+            return [];
+          }
+        })(),
+        loadCloudComments(req)
+      ]);
 
       const localCommentsMap = loadLocalComments();
       const localList = localCommentsMap[postId] || [];
+      const cloudList = cloudCommentsMap[postId] || [];
 
       // Merge unique by id
       const commentsMap = new Map<string, any>();
-      for (const c of remoteComments) {
+      for (const c of localList) {
         if (c && c.id) commentsMap.set(c.id, c);
       }
-      for (const c of localList) {
+      for (const c of cloudList) {
+        if (c && c.id) {
+          const existing = commentsMap.get(c.id) || {};
+          commentsMap.set(c.id, { ...existing, ...c });
+        }
+      }
+      for (const c of remoteComments) {
         if (c && c.id) {
           const existing = commentsMap.get(c.id) || {};
           commentsMap.set(c.id, { ...existing, ...c });

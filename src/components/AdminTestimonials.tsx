@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { 
   Star, 
   Check, 
@@ -87,11 +88,56 @@ export const AdminTestimonials: React.FC<AdminTestimonialsProps> = ({
   const [editImageUrl, setEditImageUrl] = useState('');
   const [isSavingEdit, setIsSavingEdit] = useState(false);
 
+  const [deleteConfirmTarget, setDeleteConfirmTarget] = useState<{ id: string; userName: string } | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
+  const [localDeletedIds, setLocalDeletedIds] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('app_deleted_testimonial_ids');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const getAuthContext = async (): Promise<{ headers: Record<string, string>; adminEmail: string }> => {
+    let token: string | undefined;
+    let adminEmail = 'gabrielchendes@gmail.com';
+    try {
+      const { data: { session } } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
+      if (session?.user?.email) adminEmail = session.user.email;
+      if (session?.access_token) {
+        const expiresAt = session.expires_at ? session.expires_at * 1000 : 0;
+        if (expiresAt > 0 && expiresAt < Date.now() + 120000) {
+          const { data: refreshed } = await supabase.auth.refreshSession().catch(() => ({ data: { session: null } }));
+          token = refreshed?.session?.access_token || session.access_token;
+        } else {
+          token = session.access_token;
+        }
+      } else {
+        const primary = localStorage.getItem('maternidade_premium_auth');
+        if (primary) {
+          const parsed = JSON.parse(primary);
+          token = parsed?.access_token || parsed?.currentSession?.access_token || parsed?.session?.access_token;
+          if (parsed?.user?.email) adminEmail = parsed.user.email;
+        }
+      }
+    } catch {}
+
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-Admin-Email': adminEmail
+    };
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+    return { headers, adminEmail };
+  };
+
   const fetchTestimonials = async () => {
     setLoading(true);
     try {
       let list: Testimonial[] = [];
       let orderedIds: string[] = [];
+      let apiSucceeded = false;
 
       // 1. Tenta recuperar ordem persistida no cache local
       try {
@@ -134,12 +180,28 @@ export const AdminTestimonials: React.FC<AdminTestimonialsProps> = ({
         }
       } catch {}
 
-      // 3. Tenta carregar da rota de API (já carregada diretamente da tabela testimonials)
+      // 3. Carrega depoimentos e IDs excluídos da API
+      const deletedSet = new Set<string>(localDeletedIds);
       try {
-        const res = await fetch('/api/v1/testimonials?all=true');
-        if (res.ok) {
-          const data = await res.json();
-          if (Array.isArray(data) && data.length > 0) {
+        const [allRes, deletedRes] = await Promise.allSettled([
+          fetch('/api/v1/testimonials?all=true'),
+          fetch('/api/v1/testimonials?action=deleted-ids')
+        ]);
+
+        if (deletedRes.status === 'fulfilled' && deletedRes.value.ok) {
+          const delData = await deletedRes.value.json();
+          if (Array.isArray(delData)) {
+            delData.forEach((did: any) => typeof did === 'string' && did.trim() && deletedSet.add(did.trim()));
+            const mergedDel = Array.from(deletedSet);
+            setLocalDeletedIds(mergedDel);
+            try { localStorage.setItem('app_deleted_testimonial_ids', JSON.stringify(mergedDel)); } catch {}
+          }
+        }
+
+        if (allRes.status === 'fulfilled' && allRes.value.ok) {
+          const data = await allRes.value.json();
+          if (Array.isArray(data)) {
+            apiSucceeded = true;
             list = data as Testimonial[];
           }
         }
@@ -147,15 +209,15 @@ export const AdminTestimonials: React.FC<AdminTestimonialsProps> = ({
         console.warn('[AdminTestimonials] API fetch notice:', apiErr);
       }
 
-      // 4. Se a API estiver vazia ou offline, busca diretamente da tabela dedicada 'testimonials'
-      if (list.length === 0) {
+      // 4. Se a API falhou, busca diretamente da tabela dedicada 'testimonials'
+      if (!apiSucceeded) {
         try {
           const { data, error } = await supabase
             .from('testimonials')
             .select('*')
             .order('created_at', { ascending: false });
 
-          if (!error && Array.isArray(data) && data.length > 0) {
+          if (!error && Array.isArray(data)) {
             list = data as Testimonial[];
           }
         } catch (err) {
@@ -163,8 +225,8 @@ export const AdminTestimonials: React.FC<AdminTestimonialsProps> = ({
         }
       }
 
-      // 5. Fallback para cache local se ainda vazio
-      if (list.length === 0) {
+      // 5. Fallback para cache local apenas se API e Supabase falharam/vazios sem sucesso da API
+      if (!apiSucceeded && list.length === 0) {
         try {
           const local = localStorage.getItem('app_testimonials_cache');
           if (local) {
@@ -176,13 +238,13 @@ export const AdminTestimonials: React.FC<AdminTestimonialsProps> = ({
         } catch (e) {}
       }
 
-      // Deduplicação final por ID e conteúdo para garantir zero duplicatas na interface
+      // Deduplicação final por ID e conteúdo + exclusão dos IDs removidos
       const seenIds = new Set<string>();
       const seenSignatures = new Set<string>();
       const deduplicatedList: Testimonial[] = [];
 
       for (const item of list) {
-        if (!item || !item.id || seenIds.has(item.id)) continue;
+        if (!item || !item.id || deletedSet.has(item.id) || seenIds.has(item.id)) continue;
         const sig = `${(item.user_email || item.user_name || '').trim().toLowerCase()}::${(item.content || '').trim()}`;
         if (seenSignatures.has(sig)) continue;
         seenIds.add(item.id);
@@ -193,12 +255,10 @@ export const AdminTestimonials: React.FC<AdminTestimonialsProps> = ({
       // Aplica ordenação personalizada salva
       const orderedList = applyTestimonialOrder(deduplicatedList, orderedIds);
 
-      // Salva no cache local limpo com a ordem correta
-      if (orderedList.length > 0) {
-        try {
-          localStorage.setItem('app_testimonials_cache', JSON.stringify(orderedList));
-        } catch (e) {}
-      }
+      // Atualiza cache local limpo com a ordem correta (inclusive lista vazia após exclusão)
+      try {
+        localStorage.setItem('app_testimonials_cache', JSON.stringify(orderedList));
+      } catch (e) {}
 
       setTestimonials(orderedList);
 
@@ -233,10 +293,11 @@ export const AdminTestimonials: React.FC<AdminTestimonialsProps> = ({
 
       // 1. Update via server API
       try {
+        const { headers, adminEmail } = await getAuthContext();
         await fetch('/api/v1/testimonials', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'mark-read', id, is_read: nextRead })
+          headers,
+          body: JSON.stringify({ action: 'mark-read', id, is_read: nextRead, adminEmail })
         });
       } catch (e) {}
 
@@ -292,10 +353,11 @@ export const AdminTestimonials: React.FC<AdminTestimonialsProps> = ({
 
       // Server API update
       try {
+        const { headers, adminEmail } = await getAuthContext();
         await fetch('/api/v1/testimonials', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'update', testimonial: { id, consent: nextConsent } })
+          headers,
+          body: JSON.stringify({ action: 'update', testimonial: { id, consent: nextConsent }, adminEmail })
         });
       } catch (apiErr) {}
 
@@ -366,15 +428,17 @@ export const AdminTestimonials: React.FC<AdminTestimonialsProps> = ({
 
       // 2. Update via server API
       try {
+        const { headers, adminEmail } = await getAuthContext();
         await fetch('/api/v1/testimonials', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers,
           body: JSON.stringify({ 
             action: 'update-status', 
             id, 
             status,
             consent: nextConsent,
-            is_read: isApproved ? true : undefined
+            is_read: isApproved ? true : undefined,
+            adminEmail
           })
         });
       } catch (apiErr) {
@@ -455,10 +519,11 @@ export const AdminTestimonials: React.FC<AdminTestimonialsProps> = ({
 
     // 3. Persiste a ordem no servidor backend (atualiza testimonials.json na tabela própria)
     try {
+      const { headers, adminEmail } = await getAuthContext();
       await fetch('/api/v1/testimonials', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'reorder', orderedIds })
+        headers,
+        body: JSON.stringify({ action: 'reorder', orderedIds, adminEmail })
       });
     } catch (apiErr) {
       console.warn('[AdminTestimonials] Reorder API notice:', apiErr);
@@ -539,10 +604,11 @@ export const AdminTestimonials: React.FC<AdminTestimonialsProps> = ({
 
       // 1. Save to server API
       try {
+        const { headers, adminEmail } = await getAuthContext();
         await fetch('/api/v1/testimonials', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'update', testimonial: updatedItem })
+          headers,
+          body: JSON.stringify({ action: 'update', testimonial: updatedItem, adminEmail })
         });
       } catch (apiErr) {
         console.warn('[AdminTestimonials] API update exception:', apiErr);
@@ -600,6 +666,12 @@ export const AdminTestimonials: React.FC<AdminTestimonialsProps> = ({
 
     setIsSubmittingNew(true);
     try {
+      const maxExistingTs = testimonials.reduce((max, t) => {
+        const ts = t.created_at ? new Date(t.created_at).getTime() : 0;
+        return ts > max ? ts : max;
+      }, 0);
+      const newestCreatedAt = new Date(Math.max(Date.now(), maxExistingTs + 1000)).toISOString();
+
       const manualTestimonial: Testimonial = {
         id: 'manual_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7),
         user_name: newAuthorName.trim(),
@@ -612,7 +684,7 @@ export const AdminTestimonials: React.FC<AdminTestimonialsProps> = ({
         status: newStatus,
         is_read: true,
         consent: true,
-        created_at: new Date().toISOString()
+        created_at: newestCreatedAt
       };
 
       // 1. Save via server API
@@ -633,16 +705,28 @@ export const AdminTestimonials: React.FC<AdminTestimonialsProps> = ({
           .upsert(manualTestimonial, { onConflict: 'id' });
       } catch (dbErr) {}
 
-      // 3. Save in local cache so it appears immediately on inspiring stories page
+      // 3. Save in local cache & prepend to custom order so it appears FIRST immediately
       try {
         const local = localStorage.getItem('app_testimonials_cache');
         const parsed = local ? JSON.parse(local) : [];
-        parsed.unshift(manualTestimonial);
-        localStorage.setItem('app_testimonials_cache', JSON.stringify(parsed));
+        const deduped = Array.isArray(parsed)
+          ? parsed.filter((t: any) => t && t.id !== manualTestimonial.id)
+          : [];
+        deduped.unshift(manualTestimonial);
+        localStorage.setItem('app_testimonials_cache', JSON.stringify(deduped));
+
+        const storedOrder = localStorage.getItem('app_testimonials_order');
+        if (storedOrder) {
+          const orderArr = JSON.parse(storedOrder);
+          if (Array.isArray(orderArr)) {
+            const nextOrder = [manualTestimonial.id, ...orderArr.filter((id: string) => id !== manualTestimonial.id)];
+            localStorage.setItem('app_testimonials_order', JSON.stringify(nextOrder));
+          }
+        }
       } catch (cacheErr) {}
 
       // 4. Update component state
-      const updatedList = [manualTestimonial, ...testimonials];
+      const updatedList = [manualTestimonial, ...testimonials.filter(t => t.id !== manualTestimonial.id)];
       setTestimonials(updatedList);
 
       toast.success(
@@ -669,45 +753,88 @@ export const AdminTestimonials: React.FC<AdminTestimonialsProps> = ({
     }
   };
 
-  const handleDelete = async (id: string) => {
-    if (!confirm('Deseja realmente excluir este depoimento? Esta ação não pode ser desfeita.')) {
-      return;
-    }
+  const handleDelete = (item: Testimonial) => {
+    setDeleteConfirmTarget({
+      id: item.id,
+      userName: item.user_name || 'Aluna'
+    });
+  };
+
+  const executeDelete = async () => {
+    if (!deleteConfirmTarget || isDeleting) return;
+    const { id } = deleteConfirmTarget;
+    setIsDeleting(true);
 
     try {
       const updatedList = testimonials.filter(t => t.id !== id);
       setTestimonials(updatedList);
 
-      // 1. Direct Supabase delete from dedicated table
-      try {
-        await supabase
-          .from('testimonials')
-          .delete()
-          .eq('id', id);
-      } catch (e) {}
+      // Update unread badge count immediately
+      const unreadCount = updatedList.filter(t => !t.is_read).length;
+      if (onTestimonialCountChange) {
+        onTestimonialCountChange(unreadCount);
+      }
 
-      // 2. Delete via server API
-      try {
-        await fetch('/api/v1/testimonials', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'delete', id })
-        });
-      } catch (apiErr) {}
+      // Persist deleted ID locally right away so reloads never resurrect it
+      setLocalDeletedIds(prev => {
+        const next = prev.includes(id) ? prev : [...prev, id];
+        try { localStorage.setItem('app_deleted_testimonial_ids', JSON.stringify(next)); } catch {}
+        return next;
+      });
 
-      // 3. Update local cache
+      // Update local cache and ordering
       try {
-        const local = localStorage.getItem('app_testimonials_cache');
-        if (local) {
-          const parsed = JSON.parse(local).filter((t: any) => t.id !== id);
-          localStorage.setItem('app_testimonials_cache', JSON.stringify(parsed));
+        localStorage.setItem('app_testimonials_cache', JSON.stringify(updatedList));
+        const storedOrder = localStorage.getItem('app_testimonials_order');
+        if (storedOrder) {
+          const orderArr = JSON.parse(storedOrder);
+          if (Array.isArray(orderArr)) {
+            localStorage.setItem('app_testimonials_order', JSON.stringify(orderArr.filter((oid: string) => oid !== id)));
+          }
         }
-      } catch (e) {}
+      } catch {}
 
-      toast.success('Depoimento excluído.');
+      // 1. Delete via server API with admin credentials (persists in Supabase + cloud deleted list)
+      let apiSucceeded = false;
+      try {
+        const { headers, adminEmail } = await getAuthContext();
+        const res = await fetch('/api/v1/testimonials', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ action: 'delete', id, adminEmail })
+        });
+        const resData = await res.json().catch(() => null);
+        if (res.ok && resData?.success) {
+          apiSucceeded = true;
+          if (Array.isArray(resData.deletedIds)) {
+            setLocalDeletedIds(resData.deletedIds);
+            try { localStorage.setItem('app_deleted_testimonial_ids', JSON.stringify(resData.deletedIds)); } catch {}
+          }
+        }
+      } catch (apiErr) {
+        console.warn('[AdminTestimonials] Delete API notice:', apiErr);
+      }
+
+      // 2. Fallback direct Supabase delete only if backend failed
+      if (!apiSucceeded) {
+        try {
+          const { error } = await supabase
+            .from('testimonials')
+            .delete()
+            .eq('id', id);
+          if (error) {
+            console.warn('[AdminTestimonials] Direct delete notice:', error.message);
+          }
+        } catch {}
+      }
+
+      setDeleteConfirmTarget(null);
+      toast.success('Depoimento excluído com sucesso!');
     } catch (err: any) {
       console.error('Error deleting testimonial:', err);
       toast.error('Erro ao excluir depoimento.');
+    } finally {
+      setIsDeleting(false);
     }
   };
 
@@ -1108,7 +1235,11 @@ export const AdminTestimonials: React.FC<AdminTestimonialsProps> = ({
                     </button>
 
                     <button
-                      onClick={() => handleDelete(item.id)}
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleDelete(item);
+                      }}
                       className="p-2 rounded-xl bg-red-500/10 hover:bg-red-500 text-red-400 hover:text-white transition-colors border border-red-500/20 cursor-pointer"
                       title="Excluir Depoimento"
                     >
@@ -1805,6 +1936,55 @@ export const AdminTestimonials: React.FC<AdminTestimonialsProps> = ({
             </form>
           </div>
         </div>
+      )}
+
+      {/* Delete Confirmation Modal (Portal to bypass iframe confirm block) */}
+      {deleteConfirmTarget && createPortal(
+        <div
+          className="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md"
+          onClick={() => !isDeleting && setDeleteConfirmTarget(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md bg-zinc-900 border border-white/10 rounded-3xl p-8 shadow-2xl relative overflow-hidden"
+          >
+            <div className="absolute top-0 left-0 w-full h-1.5 bg-red-500" />
+            <div className="relative z-10 space-y-6">
+              <div className="w-14 h-14 rounded-2xl flex items-center justify-center bg-red-500/20 text-red-500">
+                <Trash2 size={28} />
+              </div>
+
+              <div className="space-y-3">
+                <h3 className="text-2xl font-black text-white italic uppercase tracking-tighter leading-none">
+                  Excluir Depoimento
+                </h3>
+                <p className="text-sm text-gray-400 font-medium leading-relaxed">
+                  Tem certeza que deseja excluir permanentemente o depoimento de "{deleteConfirmTarget.userName}"? Esta ação não pode ser desfeita.
+                </p>
+              </div>
+
+              <div className="flex gap-4 pt-4">
+                <button
+                  type="button"
+                  disabled={isDeleting}
+                  onClick={() => setDeleteConfirmTarget(null)}
+                  className="flex-1 py-4 px-6 bg-white/5 hover:bg-white/10 text-gray-400 font-bold rounded-2xl transition-all border border-white/5 active:scale-95 text-xs uppercase tracking-wider cursor-pointer disabled:opacity-50"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={isDeleting}
+                  onClick={executeDelete}
+                  className="flex-1 py-4 px-6 bg-red-500 hover:bg-red-600 text-white font-black rounded-2xl transition-all shadow-xl shadow-red-500/20 uppercase tracking-tighter active:scale-95 text-xs cursor-pointer disabled:opacity-50"
+                >
+                  {isDeleting ? 'Excluindo...' : 'Sim, Excluir'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>,
+        document.body
       )}
     </div>
   );

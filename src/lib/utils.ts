@@ -68,25 +68,32 @@ export async function safeFetch(url: string, options: RequestInit = {}, retries 
  * Items present in orderedIds appear first in that exact sequence;
  * any unlisted items are preserved after the ordered items.
  */
-export function applyTestimonialOrder<T extends { id: string }>(items: T[], orderedIds?: string[] | null): T[] {
+export function applyTestimonialOrder<T extends { id: string; created_at?: string }>(items: T[], orderedIds?: string[] | null): T[] {
   if (!Array.isArray(orderedIds) || orderedIds.length === 0) {
     return items;
   }
   const idMap = new Map(items.map(t => [t.id, t]));
   const orderedList: T[] = [];
+  let maxOrderedTime = 0;
 
   orderedIds.forEach(id => {
     const item = idMap.get(id);
     if (item) {
       orderedList.push(item);
+      const ts = item.created_at ? new Date(item.created_at).getTime() : 0;
+      if (ts > maxOrderedTime) maxOrderedTime = ts;
       idMap.delete(id);
     }
   });
 
-  idMap.forEach(remaining => {
-    orderedList.push(remaining);
-  });
+  const remaining = Array.from(idMap.values());
+  const newerUnlisted = remaining
+    .filter(item => (item.created_at ? new Date(item.created_at).getTime() : 0) > maxOrderedTime)
+    .sort((a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime());
+  const olderUnlisted = remaining
+    .filter(item => (item.created_at ? new Date(item.created_at).getTime() : 0) <= maxOrderedTime)
+    .sort((a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime());
 
-  return orderedList;
+  return [...newerUnlisted, ...orderedList, ...olderUnlisted];
 }
 

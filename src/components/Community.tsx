@@ -132,6 +132,35 @@ export default function Community({ user, isImportMode = false, isActive = true 
     return commentLikesCacheRef.current!;
   }, []);
 
+  const getAuthTokenSafe = useCallback(async (): Promise<string | undefined> => {
+    try {
+      const { data: { session } } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
+      if (session?.access_token) {
+        const expiresAt = session.expires_at ? session.expires_at * 1000 : 0;
+        if (expiresAt > 0 && expiresAt < Date.now() + 120000) {
+          const { data: refreshed } = await supabase.auth.refreshSession().catch(() => ({ data: { session: null } }));
+          return refreshed?.session?.access_token || session.access_token;
+        }
+        return session.access_token;
+      }
+      const { data: refreshed } = await supabase.auth.refreshSession().catch(() => ({ data: { session: null } }));
+      if (refreshed?.session?.access_token) {
+        return refreshed.session.access_token;
+      }
+      if (typeof window !== 'undefined') {
+        const primary = localStorage.getItem('maternidade_premium_auth');
+        if (primary) {
+          try {
+            const parsed = JSON.parse(primary);
+            const tok = parsed?.access_token || parsed?.currentSession?.access_token || parsed?.session?.access_token;
+            if (tok) return tok;
+          } catch {}
+        }
+      }
+    } catch {}
+    return undefined;
+  }, []);
+
   const notifyAdmin = async (type: 'post' | 'comment', content: string, postId?: string) => {
     try {
       const { data: { session } } = await supabase.auth.getSession();
@@ -535,35 +564,33 @@ export default function Community({ user, isImportMode = false, isActive = true 
     setPostToDelete(null); // Close modal immediately
 
     try {
+      const authToken = await getAuthTokenSafe();
+
       // Delete image from storage if exists
-      if (imageUrl) {
+      if (imageUrl && authToken) {
         const fileName = imageUrl.split('/').pop();
         if (fileName) {
           await supabase.storage.from('community_images').remove([`posts/${fileName}`]).catch(() => {});
         }
       }
 
-      // 1. Delete from Supabase
-      try {
-        await supabase.from('community_posts').delete().eq('id', postId);
-      } catch (err: any) {
-        console.warn('Supabase post delete notice:', err);
+      // 1. Delete from Supabase directly when regular authenticated user
+      if (!isImportMode && authToken) {
+        try {
+          await supabase.from('community_posts').delete().eq('id', postId);
+        } catch (err: any) {
+          console.warn('Supabase post delete notice:', err);
+        }
       }
 
-      // 2. Always notify backend to prune from local and cloud storage
+      // 2. Always notify backend to prune from database, cloud memory, and local storage
       try {
-        let { data: { session } } = await supabase.auth.getSession();
-        if (!session?.access_token) {
-          const refreshed = await supabase.auth.refreshSession().catch(() => ({ data: { session: null } }));
-          session = refreshed.data.session;
-        }
-
         const headers: Record<string, string> = {
           'Content-Type': 'application/json',
           'X-Admin-Email': user?.email || 'gabrielchendes@gmail.com'
         };
-        if (session?.access_token) {
-          headers['Authorization'] = `Bearer ${session.access_token}`;
+        if (authToken) {
+          headers['Authorization'] = `Bearer ${authToken}`;
         }
 
         await safeFetch('/api/v1/community?action=delete-post', {
@@ -653,21 +680,26 @@ export default function Community({ user, isImportMode = false, isActive = true 
     const { id: commentId, postId } = commentToDelete;
 
     try {
+      const authToken = await getAuthTokenSafe();
       let deleteSuccess = false;
-      try {
-        const { error } = await supabase.from('post_comments').delete().eq('id', commentId);
-        if (!error) deleteSuccess = true;
-      } catch {}
+      if (!isImportMode && authToken) {
+        try {
+          const { error } = await supabase.from('post_comments').delete().eq('id', commentId);
+          if (!error) deleteSuccess = true;
+        } catch {}
+      }
 
       if (!deleteSuccess) {
-        const { data: { session } } = await supabase.auth.getSession();
-        await safeFetch('/api/v1/admin?action=comment-delete', {
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          'X-Admin-Email': user?.email || 'gabrielchendes@gmail.com'
+        };
+        if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+
+        await safeFetch('/api/v1/community?action=delete-comment', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${session?.access_token}`
-          },
-          body: JSON.stringify({ commentId })
+          headers,
+          body: JSON.stringify({ commentId, postId })
         });
       }
 
@@ -824,6 +856,8 @@ export default function Community({ user, isImportMode = false, isActive = true 
     window.scrollTo({ top: 0, behavior: 'smooth' });
 
     try {
+      const authToken = await getAuthTokenSafe();
+
       if (adminMode && manualAvatarFile) {
         finalAvatarUrl = await uploadManualAvatar();
       }
@@ -846,62 +880,96 @@ export default function Community({ user, isImportMode = false, isActive = true 
           .from('community_images')
           .upload(filePath, compressedFile);
 
-        if (uploadError) {
-          console.error('Upload error details:', uploadError);
-          // Revert optimistic update if upload fails
-          setPosts(prev => prev.filter(p => p.id !== tempId));
-          throw new Error(t('community.upload_error'));
+        if (!uploadError) {
+          const { data: { publicUrl } } = supabase.storage
+            .from('community_images')
+            .getPublicUrl(filePath);
+          imageUrl = publicUrl;
+        } else {
+          console.warn('Direct storage upload note, routing via server upload fallback:', uploadError);
+          try {
+            const dataUrl = await new Promise<string>((resolve, reject) => {
+              const reader = new FileReader();
+              reader.onloadend = () => resolve(String(reader.result || ''));
+              reader.onerror = reject;
+              reader.readAsDataURL(compressedFile);
+            });
+            const upRes = await safeFetch('/api/v1/upload-image', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                ...(authToken ? { 'Authorization': `Bearer ${authToken}` } : {})
+              },
+              body: JSON.stringify({
+                image: dataUrl,
+                folder: 'community_posts',
+                fileName
+              })
+            });
+            if (upRes?.url) {
+              imageUrl = upRes.url;
+            } else {
+              imageUrl = dataUrl;
+            }
+          } catch (fallbackUploadErr) {
+            console.error('Upload error details:', fallbackUploadErr);
+            setPosts(prev => prev.filter(p => p.id !== tempId));
+            throw new Error(t('community.upload_error'));
+          }
         }
-
-        const { data: { publicUrl } } = supabase.storage
-          .from('community_images')
-          .getPublicUrl(filePath);
-        
-        imageUrl = publicUrl;
       }
 
-      console.log('🔎 Query Supabase: community_posts (insert)');
       let newPost: CommunityPost | null = null;
       let insertError: any = null;
+      const postUserAvatar = (adminMode && personaActive) ? finalAvatarUrl : authorAvatar;
 
-      try {
-        const { data, error } = await supabase.from('community_posts').insert({
-          user_id: user.id,
-          user_email: user.email,
-          user_name: authorName,
-          user_avatar_url: (adminMode && personaActive) ? finalAvatarUrl : authorAvatar,
-          content: content,
-          image_url: imageUrl || null,
-          reply_to_id: optimisticPost.reply_to_id,
-          reply_to_content: optimisticPost.reply_to_content,
-          reply_to_user_name: optimisticPost.reply_to_user_name,
-        }).select().single();
+      // In AdminPanel (isImportMode) or when no authenticated session exists, go directly through backend API to avoid 401/RLS failures
+      if (!isImportMode && authToken) {
+        try {
+          console.log('🔎 Query Supabase: community_posts (insert)');
+          const { data, error } = await supabase.from('community_posts').insert({
+            user_id: user.id,
+            user_email: user.email,
+            user_name: authorName,
+            user_avatar_url: postUserAvatar,
+            content: content,
+            image_url: imageUrl || null,
+            reply_to_id: optimisticPost.reply_to_id,
+            reply_to_content: optimisticPost.reply_to_content,
+            reply_to_user_name: optimisticPost.reply_to_user_name,
+          }).select().single();
 
-        if (error) {
-          insertError = error;
-        } else if (data) {
-          newPost = data as CommunityPost;
+          if (error) {
+            insertError = error;
+          } else if (data) {
+            newPost = data as CommunityPost;
+          }
+        } catch (err: any) {
+          insertError = err;
         }
-      } catch (err: any) {
-        insertError = err;
       }
 
-      // If direct insert failed (e.g. RLS 42501, session mismatch, or permissions), route via backend community API
       if (insertError || !newPost) {
-        console.warn('Direct Supabase insert note (RLS or policy), routing via backend community API fallback:', insertError?.code || insertError?.message);
+        if (insertError) {
+          console.warn('Direct Supabase insert note (RLS or policy), routing via backend community API fallback:', insertError?.code || insertError?.message);
+        }
         try {
-          const { data: { session } } = await supabase.auth.getSession();
+          const headers: Record<string, string> = {
+            'Content-Type': 'application/json',
+            ...(user?.email ? { 'X-Admin-Email': user.email } : {})
+          };
+          if (authToken) {
+            headers['Authorization'] = `Bearer ${authToken}`;
+          }
+
           const apiRes = await safeFetch('/api/v1/community?action=create-post', {
             method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'Authorization': session?.access_token ? `Bearer ${session.access_token}` : ''
-            },
+            headers,
             body: JSON.stringify({
               user_id: user.id,
               user_email: user.email,
               user_name: authorName,
-              user_avatar_url: (adminMode && personaActive) ? finalAvatarUrl : authorAvatar,
+              user_avatar_url: postUserAvatar,
               content: content,
               image_url: imageUrl || null,
               reply_to_id: optimisticPost.reply_to_id,
@@ -931,6 +999,9 @@ export default function Community({ user, isImportMode = false, isActive = true 
       if (newPost) {
         // Replace temp post with real one
         setPosts(prev => prev.map(p => p.id === tempId ? newPost as CommunityPost : p));
+        try {
+          dataCache.invalidate('community_cached_posts');
+        } catch {}
         
         // Notify Admin if student posting or persona active
         if (!adminMode || personaActive) {
@@ -952,26 +1023,32 @@ export default function Community({ user, isImportMode = false, isActive = true 
   const handleUpdatePost = async () => {
     if (!editingPost || !editContent.trim()) return;
     try {
-      console.log('🔎 Query Supabase: community_posts (update)');
+      const authToken = await getAuthTokenSafe();
       let updateError: any = null;
-      try {
-        const { error } = await supabase
-          .from('community_posts')
-          .update({ content: editContent })
-          .eq('id', editingPost.id);
-        if (error) updateError = error;
-      } catch (err: any) {
-        updateError = err;
+
+      if (!isImportMode && authToken) {
+        try {
+          console.log('🔎 Query Supabase: community_posts (update)');
+          const { error } = await supabase
+            .from('community_posts')
+            .update({ content: editContent })
+            .eq('id', editingPost.id);
+          if (error) updateError = error;
+        } catch (err: any) {
+          updateError = err;
+        }
       }
 
-      if (updateError) {
-        const { data: { session } } = await supabase.auth.getSession();
+      if (isImportMode || !authToken || updateError) {
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          ...(user?.email ? { 'X-Admin-Email': user.email } : {})
+        };
+        if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+
         await safeFetch('/api/v1/community?action=update-post', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': session?.access_token ? `Bearer ${session.access_token}` : ''
-          },
+          headers,
           body: JSON.stringify({
             postId: editingPost.id,
             content: editContent
@@ -980,6 +1057,9 @@ export default function Community({ user, isImportMode = false, isActive = true 
       }
 
       setPosts(prev => prev.map(p => p.id === editingPost.id ? { ...p, content: editContent } : p));
+      try {
+        dataCache.invalidate('community_cached_posts');
+      } catch {}
       setEditingPost(null);
       toast.success(t('community.post_updated'));
     } catch (error) {
@@ -1002,29 +1082,22 @@ export default function Community({ user, isImportMode = false, isActive = true 
         }
       }
 
-      let updateError: any = null;
-      try {
-        const { error } = await supabase
-          .from('post_comments')
-          .update({ content: finalContent })
-          .eq('id', commentId);
-        if (error) updateError = error;
-      } catch (err: any) {
-        updateError = err;
-      }
-
-      let { data: { session } } = await supabase.auth.getSession();
-      if (!session?.access_token) {
-        const refreshed = await supabase.auth.refreshSession().catch(() => ({ data: { session: null } }));
-        session = refreshed.data.session;
+      const authToken = await getAuthTokenSafe();
+      if (!isImportMode && authToken) {
+        try {
+          await supabase
+            .from('post_comments')
+            .update({ content: finalContent })
+            .eq('id', commentId);
+        } catch {}
       }
 
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
         'X-Admin-Email': user?.email || 'gabrielchendes@gmail.com'
       };
-      if (session?.access_token) {
-        headers['Authorization'] = `Bearer ${session.access_token}`;
+      if (authToken) {
+        headers['Authorization'] = `Bearer ${authToken}`;
       }
 
       await safeFetch('/api/v1/community?action=update-comment', {
@@ -1135,31 +1208,36 @@ export default function Community({ user, isImportMode = false, isActive = true 
     setExpandedComments(prev => (prev.includes(postId) ? prev : [...prev, postId]));
 
     try {
+      const authToken = await getAuthTokenSafe();
       let data: any = null;
       let insertError: any = null;
 
-      try {
-        const res = await supabase.from('post_comments').insert({
-          post_id: postId,
-          user_id: user.id,
-          user_name: authorName,
-          user_avatar_url: authorAvatar,
-          content: content,
-        }).select().single();
-        if (res.error) insertError = res.error;
-        else data = res.data;
-      } catch (err: any) {
-        insertError = err;
+      if (!isImportMode && authToken) {
+        try {
+          const res = await supabase.from('post_comments').insert({
+            post_id: postId,
+            user_id: user.id,
+            user_name: authorName,
+            user_avatar_url: authorAvatar,
+            content: content,
+          }).select().single();
+          if (res.error) insertError = res.error;
+          else data = res.data;
+        } catch (err: any) {
+          insertError = err;
+        }
       }
 
       if (insertError || !data) {
-        const { data: { session } } = await supabase.auth.getSession();
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          ...(user?.email ? { 'X-Admin-Email': user.email } : {})
+        };
+        if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+
         const apiRes = await safeFetch('/api/v1/community?action=create-comment', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': session?.access_token ? `Bearer ${session.access_token}` : ''
-          },
+          headers,
           body: JSON.stringify({
             postId,
             user_id: user.id,
@@ -1179,7 +1257,7 @@ export default function Community({ user, isImportMode = false, isActive = true 
             [postId]: (prev[postId] || []).filter(c => c.id !== tempCommentId)
           }));
           setPosts(prev => prev.map(p => p.id === postId ? { ...p, comments_count: Math.max(0, (p.comments_count || 0) - 1) } : p));
-          throw insertError || new Error('Falha ao adicionar comentário');
+          throw insertError || new Error(apiRes?.error || 'Falha ao adicionar comentário');
         }
       }
 
@@ -1188,6 +1266,9 @@ export default function Community({ user, isImportMode = false, isActive = true 
           ...prev,
           [postId]: (prev[postId] || []).map(c => c.id === tempCommentId ? data : c)
         }));
+        try {
+          dataCache.invalidate('community_cached_posts');
+        } catch {}
 
         if (!adminMode || personaActive) {
           notifyAdmin('comment', content, postId).catch(e => console.warn(e));

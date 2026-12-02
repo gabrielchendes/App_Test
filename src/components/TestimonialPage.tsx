@@ -134,6 +134,17 @@ export const TestimonialPage: React.FC<TestimonialPageProps> = ({
           : [];
         filtered.unshift(testimonialData);
         localStorage.setItem('app_testimonials_cache', JSON.stringify(filtered.slice(0, 50)));
+
+        const storedOrder = localStorage.getItem('app_testimonials_order');
+        if (storedOrder) {
+          const orderArr = JSON.parse(storedOrder);
+          if (Array.isArray(orderArr)) {
+            localStorage.setItem(
+              'app_testimonials_order',
+              JSON.stringify([canonicalId, ...orderArr.filter((id: string) => id !== canonicalId)])
+            );
+          }
+        }
       } catch (cacheErr) {
         console.warn('[Testimonial] Local storage cache exception:', cacheErr);
       }

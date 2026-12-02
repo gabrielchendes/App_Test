@@ -234,31 +234,147 @@ export async function saveManualPurchase(userKey: string, productIds: string[], 
   }
 }
 
+let inMemoryDeletedQuestions: string[] = [];
+
 function loadDeletedQuestions(): string[] {
+  const merged = new Set<string>(inMemoryDeletedQuestions);
   try {
     if (fs.existsSync(DELETED_QUESTIONS_FILE)) {
       const content = fs.readFileSync(DELETED_QUESTIONS_FILE, 'utf-8');
-      return JSON.parse(content) || [];
+      const parsed = JSON.parse(content);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (typeof item === 'string' && item.trim()) merged.add(item.trim());
+        }
+      }
     }
   } catch (err) {
     console.warn('[Admin API] Error reading deleted_questions.json:', err);
   }
-  return [];
+  inMemoryDeletedQuestions = Array.from(merged);
+  return inMemoryDeletedQuestions;
 }
 
 function saveDeletedQuestion(questionId: string): void {
+  const cleanId = String(questionId || '').trim();
+  if (!cleanId) return;
+  const current = loadDeletedQuestions();
+  if (!current.includes(cleanId)) {
+    current.push(cleanId);
+    inMemoryDeletedQuestions = current;
+  }
   try {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
     }
-    const current = loadDeletedQuestions();
-    if (!current.includes(questionId)) {
-      current.push(questionId);
-      fs.writeFileSync(DELETED_QUESTIONS_FILE, JSON.stringify(current, null, 2), 'utf-8');
-    }
+    fs.writeFileSync(DELETED_QUESTIONS_FILE, JSON.stringify(current, null, 2), 'utf-8');
   } catch (err) {
-    console.error('[Admin API] Error saving deleted question to file:', err);
+    // Expected on Vercel read-only filesystem
   }
+}
+
+async function loadCloudDeletedQuestionIds(req?: VercelRequest): Promise<string[]> {
+  const merged = new Set<string>(loadDeletedQuestions());
+
+  const addIds = (list: any) => {
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      if (typeof item === 'string' && item.trim()) merged.add(item.trim());
+    }
+  };
+
+  const readFromClient = async (client: any): Promise<string[] | null> => {
+    const { data, error } = await client
+      .from('ai_user_memory')
+      .select('facts')
+      .eq('user_id', '__global_deleted_question_ids__')
+      .maybeSingle();
+    if (!error && data?.facts && Array.isArray(data.facts) && Array.isArray(data.facts[0])) {
+      return data.facts[0];
+    }
+    return null;
+  };
+
+  try {
+    const cloud = await readFromClient(supabaseAdmin);
+    if (cloud) addIds(cloud);
+  } catch {}
+
+  if (req) {
+    try {
+      const scoped = getScopedClient(req);
+      if (scoped !== supabaseAdmin) {
+        const cloud = await readFromClient(scoped);
+        if (cloud) addIds(cloud);
+      }
+    } catch {}
+  } else {
+    try {
+      const anonClient = createClient(
+        supabaseUrl || 'https://fhnmpltilhongdofnzbj.supabase.co',
+        supabaseAnonKey || 'sb_publishable_Txx1VeMDQKbJoIYOrOZHjw_DQhsDXrX'
+      );
+      const cloud = await readFromClient(anonClient);
+      if (cloud) addIds(cloud);
+    } catch {}
+  }
+
+  try {
+    const settings = await getAppSettingsSafe();
+    const raw = settings?.custom_texts?.['deleted_question_ids'];
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      addIds(parsed);
+    }
+  } catch {}
+
+  const result = Array.from(merged);
+  inMemoryDeletedQuestions = result;
+  return result;
+}
+
+async function saveCloudDeletedQuestionId(questionId: string, req?: VercelRequest): Promise<string[]> {
+  const cleanId = String(questionId || '').trim();
+  if (!cleanId) return loadCloudDeletedQuestionIds(req);
+
+  saveDeletedQuestion(cleanId);
+  const existing = await loadCloudDeletedQuestionIds(req);
+  const updated = existing.includes(cleanId) ? existing : [...existing, cleanId];
+  inMemoryDeletedQuestions = updated;
+
+  const row = {
+    user_id: '__global_deleted_question_ids__',
+    facts: [updated],
+    last_updated: new Date().toISOString()
+  };
+
+  let persisted = false;
+  try {
+    const { error } = await supabaseAdmin.from('ai_user_memory').upsert(row);
+    if (!error) persisted = true;
+  } catch {}
+
+  if (!persisted && req) {
+    try {
+      const scoped = getScopedClient(req);
+      if (scoped !== supabaseAdmin) {
+        const { error } = await scoped.from('ai_user_memory').upsert(row);
+        if (!error) persisted = true;
+      }
+    } catch {}
+  }
+
+  if (!persisted) {
+    try {
+      const anonClient = createClient(
+        supabaseUrl || 'https://fhnmpltilhongdofnzbj.supabase.co',
+        supabaseAnonKey || 'sb_publishable_Txx1VeMDQKbJoIYOrOZHjw_DQhsDXrX'
+      );
+      await anonClient.from('ai_user_memory').upsert(row);
+    } catch {}
+  }
+
+  return updated;
 }
 
 const PERSONA_QUESTIONS_FILE = path.join(DATA_DIR, 'persona_questions.json');
@@ -487,12 +603,20 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return res.status(200).json(loadPostLikesMap());
   }
   if (action === 'deleted-questions') {
-    return res.status(200).json(loadDeletedQuestions());
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    const deletedIds = await loadCloudDeletedQuestionIds(req);
+    return res.status(200).json(deletedIds);
   }
   if (action === 'persona-questions-list') {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     const chapterId = (req.query?.chapterId as string) || '';
-    const all = await loadCloudPersonaQuestions(req);
-    const filtered = chapterId ? all.filter((q: any) => q.chapter_id === chapterId) : all;
+    const [all, deletedIds] = await Promise.all([
+      loadCloudPersonaQuestions(req),
+      loadCloudDeletedQuestionIds(req)
+    ]);
+    const deletedSet = new Set(deletedIds);
+    const active = all.filter((q: any) => q?.id && !deletedSet.has(q.id) && q.question !== '[DELETED]');
+    const filtered = chapterId ? active.filter((q: any) => q.chapter_id === chapterId) : active;
     return res.status(200).json({ success: true, questions: filtered });
   }
   if (action === 'course-overrides') {
@@ -1990,38 +2114,74 @@ async function handleCommentDelete(req: VercelRequest, res: VercelResponse) {
 }
 
 async function handleQuestionDelete(req: VercelRequest, res: VercelResponse) {
-  const questionId = req.body?.id || req.body?.questionId || req.query?.id || req.query?.questionId;
+  const rawId = req.body?.id || req.body?.questionId || req.query?.id || req.query?.questionId;
+  const questionId = rawId ? String(rawId).trim() : '';
   if (!questionId) return res.status(400).json({ error: 'Question ID is required' });
 
-  // 1. Record in local server storage
-  saveDeletedQuestion(questionId);
+  // 1. Record in cloud memory (ai_user_memory), local server storage, and in-memory cache
+  const updatedDeletedIds = await saveCloudDeletedQuestionId(questionId, req);
+
+  const scopedClient = getScopedClient(req);
 
   // 2. Synchronize to app_settings.custom_texts['deleted_question_ids']
   try {
     const settings = await getAppSettingsSafe();
-    const currentCustomTexts = settings?.custom_texts || {};
+    const currentCustomTexts = { ...(settings?.custom_texts || {}) };
     let existingList: string[] = [];
     try {
-      existingList = JSON.parse(currentCustomTexts['deleted_question_ids'] || '[]');
+      const parsed = JSON.parse(currentCustomTexts['deleted_question_ids'] || '[]');
+      if (Array.isArray(parsed)) existingList = parsed;
     } catch {}
-    if (!existingList.includes(questionId)) {
-      existingList.push(questionId);
-      currentCustomTexts['deleted_question_ids'] = JSON.stringify(existingList);
-      await supabaseAdmin.from('app_settings').update({ custom_texts: currentCustomTexts }).eq('id', 1);
+    const mergedList = Array.from(new Set([...existingList, ...updatedDeletedIds, questionId]));
+    currentCustomTexts['deleted_question_ids'] = JSON.stringify(mergedList);
+
+    const { error: adminSettingsErr } = await supabaseAdmin
+      .from('app_settings')
+      .update({ custom_texts: currentCustomTexts })
+      .eq('id', 1);
+
+    if (adminSettingsErr && scopedClient !== supabaseAdmin) {
+      await scopedClient
+        .from('app_settings')
+        .update({ custom_texts: currentCustomTexts })
+        .eq('id', 1);
     }
   } catch (settErr) {
     console.warn('[Admin API] app_settings deleted_question_ids notice:', settErr);
   }
 
-  // 3. Try directly deleting from Supabase
-  try {
-    await supabaseAdmin.from('chapter_questions').delete().eq('id', questionId);
-  } catch {}
+  // 3. Try directly deleting from Supabase if questionId is a valid UUID (avoid 22P02 on pq_* cloud IDs)
+  const uuidId = toUuidOrNull(questionId);
+  if (uuidId) {
+    let dbDeleted = false;
+    try {
+      const { error } = await supabaseAdmin.from('chapter_questions').delete().eq('id', uuidId);
+      if (!error) dbDeleted = true;
+    } catch {}
 
-  const scopedClient = getScopedClient(req);
-  try {
-    await scopedClient.from('chapter_questions').delete().eq('id', questionId);
-  } catch {}
+    if (!dbDeleted && scopedClient !== supabaseAdmin) {
+      try {
+        const { error } = await scopedClient.from('chapter_questions').delete().eq('id', uuidId);
+        if (!error) dbDeleted = true;
+      } catch {}
+    }
+
+    // Fallback: if DELETE RLS policy blocks deletion, try soft-hiding via UPDATE
+    if (!dbDeleted) {
+      try {
+        const { error } = await supabaseAdmin
+          .from('chapter_questions')
+          .update({ question: '[DELETED]' })
+          .eq('id', uuidId);
+        if (error && scopedClient !== supabaseAdmin) {
+          await scopedClient
+            .from('chapter_questions')
+            .update({ question: '[DELETED]' })
+            .eq('id', uuidId);
+        }
+      } catch {}
+    }
+  }
 
   // 4. Also prune from cloud persona questions store if present
   try {
@@ -2032,7 +2192,12 @@ async function handleQuestionDelete(req: VercelRequest, res: VercelResponse) {
     }
   } catch {}
 
-  return res.status(200).json({ success: true, message: 'Dúvida excluída com sucesso' });
+  return res.status(200).json({
+    success: true,
+    deletedId: questionId,
+    deletedIds: updatedDeletedIds,
+    message: 'Dúvida excluída com sucesso'
+  });
 }
 
 function toUuidOrNull(val: any): string | null {

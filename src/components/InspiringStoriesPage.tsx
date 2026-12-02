@@ -88,8 +88,27 @@ export const InspiringStoriesPage: React.FC<InspiringStoriesPageProps> = ({
       const seenIds = new Set<string>();
       const seenSignatures = new Set<string>();
 
+      const deletedSet = new Set<string>();
+      try {
+        const localDeleted = JSON.parse(localStorage.getItem('app_deleted_testimonial_ids') || '[]');
+        if (Array.isArray(localDeleted)) {
+          localDeleted.forEach((id: any) => typeof id === 'string' && id.trim() && deletedSet.add(id.trim()));
+        }
+      } catch {}
+
+      try {
+        const delRes = await fetch('/api/v1/testimonials?action=deleted-ids');
+        if (delRes.ok) {
+          const delData = await delRes.json();
+          if (Array.isArray(delData)) {
+            delData.forEach((id: any) => typeof id === 'string' && id.trim() && deletedSet.add(id.trim()));
+          }
+        }
+      } catch {}
+
       const addTestimonial = (t: any) => {
         if (!t || !t.id) return;
+        if (deletedSet.has(t.id)) return;
         // Considera aprovado se status for 'approved' e consent não for explicitamente falso
         if (t.status !== 'approved') return;
         if (t.consent === false) return;
@@ -102,7 +121,22 @@ export const InspiringStoriesPage: React.FC<InspiringStoriesPageProps> = ({
         allApproved.push(t as Testimonial);
       };
 
-      // 1. Direct query to dedicated Supabase testimonials table (sem filtrar consent=false no SQL para não perder valores nulos)
+      // 1. Fetch approved testimonials from server API (already filters deleted IDs)
+      let apiLoaded = false;
+      try {
+        const res = await fetch('/api/v1/testimonials?status=approved');
+        if (res.ok) {
+          const data = await res.json();
+          if (Array.isArray(data)) {
+            apiLoaded = true;
+            data.forEach(addTestimonial);
+          }
+        }
+      } catch (apiErr) {
+        console.warn('[InspiringStories] API fetch notice:', apiErr);
+      }
+
+      // 2. Direct query to dedicated Supabase testimonials table
       try {
         const { data, error } = await supabase
           .from('testimonials')
@@ -117,29 +151,18 @@ export const InspiringStoriesPage: React.FC<InspiringStoriesPageProps> = ({
         console.warn('[InspiringStories] Supabase query notice:', e);
       }
 
-      // 2. Fetch approved testimonials from server API
-      try {
-        const res = await fetch('/api/v1/testimonials?status=approved');
-        if (res.ok) {
-          const data = await res.json();
-          if (Array.isArray(data)) {
-            data.forEach(addTestimonial);
+      // 3. Merge / Fallback from local cache only if API wasn't authoritative
+      if (!apiLoaded || allApproved.length === 0) {
+        try {
+          const cached = localStorage.getItem('app_testimonials_cache');
+          if (cached) {
+            const parsed = JSON.parse(cached);
+            if (Array.isArray(parsed)) {
+              parsed.forEach(addTestimonial);
+            }
           }
-        }
-      } catch (apiErr) {
-        console.warn('[InspiringStories] API fetch notice:', apiErr);
+        } catch (e) {}
       }
-
-      // 3. Merge / Fallback from local cache
-      try {
-        const cached = localStorage.getItem('app_testimonials_cache');
-        if (cached) {
-          const parsed = JSON.parse(cached);
-          if (Array.isArray(parsed)) {
-            parsed.forEach(addTestimonial);
-          }
-        }
-      } catch (e) {}
 
       // Recupera ordem opcional do cache local se existente
       let orderedIds: string[] = [];

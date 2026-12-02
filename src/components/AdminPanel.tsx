@@ -392,15 +392,31 @@ export default function AdminPanel({ user }: AdminPanelProps) {
   const [answerText, setAnswerText] = useState('');
   const [sendingAnswer, setSendingAnswer] = useState(false);
 
-  const deletedQuestionIds: string[] = (() => {
+  const [localDeletedQuestionIds, setLocalDeletedQuestionIds] = useState<string[]>(() => {
     try {
-      return JSON.parse(settings?.custom_texts?.['deleted_question_ids'] || '[]');
+      const raw = localStorage.getItem('app_deleted_question_ids');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
     } catch {
       return [];
     }
+  });
+
+  const deletedQuestionIds: string[] = (() => {
+    const merged = new Set<string>(localDeletedQuestionIds);
+    try {
+      const fromSettings = JSON.parse(settings?.custom_texts?.['deleted_question_ids'] || '[]');
+      if (Array.isArray(fromSettings)) {
+        for (const id of fromSettings) {
+          if (typeof id === 'string' && id.trim()) merged.add(id.trim());
+        }
+      }
+    } catch {}
+    return Array.from(merged);
   })();
-  const activeQuestions = pendingQuestions.filter(q => 
-    !deletedQuestionIds.includes(q.id) && q.question !== '[DELETED]'
+
+  const activeQuestions = pendingQuestions.filter(q =>
+    q?.id && !deletedQuestionIds.includes(q.id) && q.question !== '[DELETED]'
   );
 
   // Helper to generate realistic female portraits from randomuser.me (IDs 1-99)
@@ -637,24 +653,37 @@ export default function AdminPanel({ user }: AdminPanelProps) {
       setPersonaAnswerText('');
       setPersonaIncludeAnswer(false);
 
-      // Refresh list merging Supabase + cloud persona questions
-      const [dbRes, cloudRes] = await Promise.allSettled([
+      // Refresh list merging Supabase + cloud persona questions + server deleted IDs
+      const [dbRes, cloudRes, deletedRes] = await Promise.allSettled([
         supabase
           .from('chapter_questions')
           .select('*, chapters:chapter_id(title, modules:module_id(courses:course_id(title)))')
           .order('created_at', { ascending: false }),
-        safeFetch('/api/v1/admin?action=persona-questions-list')
+        safeFetch('/api/v1/admin?action=persona-questions-list'),
+        safeFetch('/api/v1/admin?action=deleted-questions')
       ]);
+
+      const serverDeleted = deletedRes.status === 'fulfilled' && Array.isArray(deletedRes.value)
+        ? deletedRes.value
+        : [];
+      const nextDeletedSet = new Set<string>([...deletedQuestionIds, ...serverDeleted]);
+      if (serverDeleted.length > 0) {
+        const nextDeletedList = Array.from(nextDeletedSet);
+        setLocalDeletedQuestionIds(nextDeletedList);
+        try { localStorage.setItem('app_deleted_question_ids', JSON.stringify(nextDeletedList)); } catch {}
+      }
 
       const mergedMap = new Map<string, any>();
       if (dbRes.status === 'fulfilled' && !dbRes.value.error && Array.isArray(dbRes.value.data)) {
         for (const item of dbRes.value.data) {
-          if (item?.id) mergedMap.set(item.id, item);
+          if (item?.id && !nextDeletedSet.has(item.id) && item.question !== '[DELETED]') {
+            mergedMap.set(item.id, item);
+          }
         }
       }
       if (cloudRes.status === 'fulfilled' && cloudRes.value?.success && Array.isArray(cloudRes.value.questions)) {
         for (const item of cloudRes.value.questions) {
-          if (item?.id && !mergedMap.has(item.id)) {
+          if (item?.id && !mergedMap.has(item.id) && !nextDeletedSet.has(item.id) && item.question !== '[DELETED]') {
             mergedMap.set(item.id, item);
           }
         }
@@ -693,14 +722,20 @@ export default function AdminPanel({ user }: AdminPanelProps) {
       cancelText: 'Cancelar',
       onConfirm: async () => {
         try {
-          // 1. Immediately remove from local state
+          // 1. Immediately remove from local UI state and cache in React state + localStorage
           setPendingQuestions(prev => prev.filter(q => q.id !== questionId));
+          setLocalDeletedQuestionIds(prev => {
+            const next = prev.includes(questionId) ? prev : [...prev, questionId];
+            try { localStorage.setItem('app_deleted_question_ids', JSON.stringify(next)); } catch {}
+            return next;
+          });
 
-          // 2. Add to deleted IDs in settings so it immediately hides across all screens
+          // 2. Also update settings cache object if present
           try {
             const raw = settings?.custom_texts?.['deleted_question_ids'];
             let list: string[] = [];
             try { list = JSON.parse(raw || '[]'); } catch {}
+            if (!Array.isArray(list)) list = [];
             if (!list.includes(questionId)) {
               list.push(questionId);
               if (settings?.custom_texts) {
@@ -709,7 +744,7 @@ export default function AdminPanel({ user }: AdminPanelProps) {
             }
           } catch {}
 
-          // 3. Call Admin API to persist deletion in storage and app_settings
+          // 3. Call Admin API (awaited) to persist deletion in Supabase, cloud memory, and app_settings
           const token = await getAdminTokenSafe();
           const deleteHeaders: Record<string, string> = {
             'Content-Type': 'application/json',
@@ -718,24 +753,43 @@ export default function AdminPanel({ user }: AdminPanelProps) {
           if (token) {
             deleteHeaders['Authorization'] = `Bearer ${token}`;
           }
-          safeFetch(`/api/v1/admin?action=question-delete`, {
-            method: 'POST',
-            headers: deleteHeaders,
-            body: JSON.stringify({ id: questionId, adminEmail: user?.email || 'gabrielchendes@gmail.com' })
-          }).catch(e => console.warn('[AdminPanel] question-delete API notice:', e));
 
-          // 4. Also safely try direct delete in case DB allows it, without throwing
-          supabase
-            .from('chapter_questions')
-            .delete()
-            .eq('id', questionId)
-            .then(() => {})
-            .catch(() => {});
+          let apiSucceeded = false;
+          try {
+            const apiRes = await safeFetch(`/api/v1/admin?action=question-delete`, {
+              method: 'POST',
+              headers: deleteHeaders,
+              body: JSON.stringify({ id: questionId, adminEmail: user?.email || 'gabrielchendes@gmail.com' })
+            });
+            if (apiRes?.success) {
+              apiSucceeded = true;
+              if (Array.isArray(apiRes.deletedIds)) {
+                setLocalDeletedQuestionIds(apiRes.deletedIds);
+                try { localStorage.setItem('app_deleted_question_ids', JSON.stringify(apiRes.deletedIds)); } catch {}
+              }
+            }
+          } catch (e) {
+            console.warn('[AdminPanel] question-delete API notice:', e);
+          }
+
+          // 4. Fallback direct Supabase delete ONLY if backend failed and ID is a valid UUID
+          const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(questionId);
+          if (!apiSucceeded && isUuid) {
+            try {
+              const { error } = await supabase
+                .from('chapter_questions')
+                .delete()
+                .eq('id', questionId);
+              if (error) {
+                console.warn('[AdminPanel] Direct chapter_questions delete notice:', error.message);
+              }
+            } catch {}
+          }
 
           toast.success('Dúvida excluída com sucesso!');
         } catch (err: any) {
           console.warn('[AdminPanel] Notice in handleDeleteQuestion:', err);
-          toast.success('Dúvida excluída com sucesso!');
+          toast.error('Erro ao excluir dúvida. Tente novamente.');
         }
       }
     });
@@ -1165,27 +1219,34 @@ export default function AdminPanel({ user }: AdminPanelProps) {
 
   useEffect(() => {
     const fetchUnreadTestimonials = async () => {
-      // 1. Direct query count from dedicated testimonials table
+      const deletedSet = new Set<string>();
       try {
-        const { count, error } = await supabase
-          .from('testimonials')
-          .select('*', { count: 'exact', head: true })
-          .eq('is_read', false);
-        if (!error && typeof count === 'number') {
-          setUnreadTestimonialsCount(count);
-          return;
-        }
-      } catch (e) {}
+        const raw = localStorage.getItem('app_deleted_testimonial_ids');
+        const parsed = raw ? JSON.parse(raw) : [];
+        if (Array.isArray(parsed)) parsed.forEach((id: any) => typeof id === 'string' && deletedSet.add(id));
+      } catch {}
 
-      // 2. Fallback to API route
+      // 1. Prefer API route (already filters deleted IDs across DB + cloud memory)
       try {
         const res = await fetch('/api/v1/testimonials?all=true');
         if (res.ok) {
           const data = await res.json();
           if (Array.isArray(data)) {
-            setUnreadTestimonialsCount(data.filter((t: any) => !t.is_read).length);
+            setUnreadTestimonialsCount(data.filter((t: any) => !t.is_read && !deletedSet.has(t.id)).length);
             return;
           }
+        }
+      } catch (e) {}
+
+      // 2. Fallback to direct query from dedicated testimonials table
+      try {
+        const { data, error } = await supabase
+          .from('testimonials')
+          .select('id, is_read')
+          .eq('is_read', false);
+        if (!error && Array.isArray(data)) {
+          setUnreadTestimonialsCount(data.filter((t: any) => !deletedSet.has(t.id)).length);
+          return;
         }
       } catch (e) {}
 
@@ -1194,7 +1255,7 @@ export default function AdminPanel({ user }: AdminPanelProps) {
         const local = localStorage.getItem('app_testimonials_cache');
         if (local) {
           const parsed = JSON.parse(local);
-          setUnreadTestimonialsCount(parsed.filter((t: any) => !t.is_read).length);
+          setUnreadTestimonialsCount(parsed.filter((t: any) => !t.is_read && !deletedSet.has(t.id)).length);
         }
       } catch {}
     };
@@ -1510,29 +1571,36 @@ export default function AdminPanel({ user }: AdminPanelProps) {
 
     // Fetch unread testimonials count for badge
     const fetchUnreadTestimonials = async () => {
+      const deletedSet = new Set<string>();
+      try {
+        const raw = localStorage.getItem('app_deleted_testimonial_ids');
+        const parsed = raw ? JSON.parse(raw) : [];
+        if (Array.isArray(parsed)) parsed.forEach((id: any) => typeof id === 'string' && deletedSet.add(id));
+      } catch {}
+
       try {
         const res = await fetch('/api/v1/testimonials?all=true');
         if (res.ok) {
           const data = await res.json();
           if (Array.isArray(data)) {
-            setUnreadTestimonialsCount(data.filter((t: any) => !t.is_read).length);
+            setUnreadTestimonialsCount(data.filter((t: any) => !t.is_read && !deletedSet.has(t.id)).length);
             return;
           }
         }
       } catch (e) {}
       try {
-        const { count, error } = await supabase
+        const { data, error } = await supabase
           .from('testimonials')
-          .select('*', { count: 'exact', head: true })
+          .select('id, is_read')
           .eq('is_read', false);
 
-        if (!error && typeof count === 'number') {
-          setUnreadTestimonialsCount(count);
+        if (!error && Array.isArray(data)) {
+          setUnreadTestimonialsCount(data.filter((t: any) => !deletedSet.has(t.id)).length);
         } else {
           const local = localStorage.getItem('app_testimonials_cache');
           if (local) {
             const parsed = JSON.parse(local);
-            const unread = parsed.filter((t: any) => !t.is_read).length;
+            const unread = parsed.filter((t: any) => !t.is_read && !deletedSet.has(t.id)).length;
             setUnreadTestimonialsCount(unread);
           }
         }
@@ -1672,30 +1740,47 @@ export default function AdminPanel({ user }: AdminPanelProps) {
       if (pendingQuestions.length === 0 || activeTab === 'questions') {
         tasks.push((async () => {
           try {
-            const [dbRes, cloudRes] = await Promise.allSettled([
+            const [dbRes, cloudRes, deletedRes] = await Promise.allSettled([
               supabase
                 .from('chapter_questions')
                 .select('*, chapters:chapter_id(title, modules:module_id(courses:course_id(title)))')
                 .order('created_at', { ascending: false }),
-              safeFetch('/api/v1/admin?action=persona-questions-list')
+              safeFetch('/api/v1/admin?action=persona-questions-list'),
+              safeFetch('/api/v1/admin?action=deleted-questions')
             ]);
+
+            const serverDeleted = deletedRes.status === 'fulfilled' && Array.isArray(deletedRes.value)
+              ? deletedRes.value
+              : [];
+            const mergedDeletedSet = new Set<string>([...deletedQuestionIds, ...serverDeleted]);
+            if (serverDeleted.length > 0) {
+              const nextDeletedList = Array.from(mergedDeletedSet);
+              setLocalDeletedQuestionIds(nextDeletedList);
+              try { localStorage.setItem('app_deleted_question_ids', JSON.stringify(nextDeletedList)); } catch {}
+            }
 
             const mergedMap = new Map<string, any>();
             const dbData = dbRes.status === 'fulfilled' && !dbRes.value.error ? dbRes.value.data : null;
             if (Array.isArray(dbData)) {
               for (const item of dbData) {
-                if (item?.id) mergedMap.set(item.id, item);
+                if (item?.id && !mergedDeletedSet.has(item.id) && item.question !== '[DELETED]') {
+                  mergedMap.set(item.id, item);
+                }
               }
               if (activeTab === 'questions') {
-                const unreadIds = dbData.filter((q: any) => !q.is_read_by_admin).map((q: any) => q.id);
+                const unreadIds = dbData
+                  .filter((q: any) => !q.is_read_by_admin && !mergedDeletedSet.has(q.id) && q.question !== '[DELETED]')
+                  .map((q: any) => q.id);
                 if (unreadIds.length > 0) {
-                  await supabase.from('chapter_questions').update({ is_read_by_admin: true }).in('id', unreadIds);
+                  try {
+                    await supabase.from('chapter_questions').update({ is_read_by_admin: true }).in('id', unreadIds);
+                  } catch {}
                 }
               }
             }
             if (cloudRes.status === 'fulfilled' && cloudRes.value?.success && Array.isArray(cloudRes.value.questions)) {
               for (const item of cloudRes.value.questions) {
-                if (item?.id && !mergedMap.has(item.id)) {
+                if (item?.id && !mergedMap.has(item.id) && !mergedDeletedSet.has(item.id) && item.question !== '[DELETED]') {
                   mergedMap.set(item.id, item);
                 }
               }
@@ -3577,7 +3662,7 @@ export default function AdminPanel({ user }: AdminPanelProps) {
             label="Dúvidas" 
             active={activeTab === 'questions'} 
             onClick={() => { setActiveTab('questions'); setIsMobileMenuOpen(false); }} 
-            badge={pendingQuestions.filter(q => !q.is_read_by_admin).length || undefined}
+            badge={activeQuestions.filter(q => !q.is_read_by_admin).length || undefined}
           />
           <SidebarItem 
             icon={<MessageSquare size={20} />} 
@@ -3789,7 +3874,10 @@ export default function AdminPanel({ user }: AdminPanelProps) {
                                 </div>
                                 <button
                                   type="button"
-                                  onClick={() => handleDeleteQuestion(q.id, q.user_name || 'Aluna')}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleDeleteQuestion(q.id, q.user_name || 'Aluna');
+                                  }}
                                   className="p-2 bg-red-500/10 hover:bg-red-500 text-red-400 hover:text-white rounded-xl transition-all border border-red-500/20 active:scale-95 cursor-pointer shadow-sm group/trash"
                                   title="Excluir dúvida"
                                 >

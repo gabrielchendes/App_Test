@@ -73,13 +73,14 @@ export default function ChapterQuestions({ chapterId, userId: initialUserId, use
 
   const fetchQuestions = async () => {
     try {
-      const [dbRes, cloudRes] = await Promise.allSettled([
+      const [dbRes, cloudRes, deletedRes] = await Promise.allSettled([
         supabase
           .from('chapter_questions')
           .select('*')
           .eq('chapter_id', chapterId)
           .order('created_at', { ascending: false }),
-        safeFetch(`/api/v1/admin?action=persona-questions-list&chapterId=${encodeURIComponent(chapterId)}`)
+        safeFetch(`/api/v1/admin?action=persona-questions-list&chapterId=${encodeURIComponent(chapterId)}`),
+        safeFetch('/api/v1/admin?action=deleted-questions')
       ]);
 
       let dbData: ChapterQuestion[] = [];
@@ -96,13 +97,18 @@ export default function ChapterQuestions({ chapterId, userId: initialUserId, use
         }
       }
 
-      const deletedIds: string[] = (() => {
-        try {
-          return JSON.parse(settings?.custom_texts?.['deleted_question_ids'] || '[]');
-        } catch {
-          return [];
-        }
-      })();
+      const deletedIdsSet = new Set<string>();
+      try {
+        const fromSettings = JSON.parse(settings?.custom_texts?.['deleted_question_ids'] || '[]');
+        if (Array.isArray(fromSettings)) fromSettings.forEach((id: any) => typeof id === 'string' && deletedIdsSet.add(id));
+      } catch {}
+      try {
+        const fromLocal = JSON.parse(localStorage.getItem('app_deleted_question_ids') || '[]');
+        if (Array.isArray(fromLocal)) fromLocal.forEach((id: any) => typeof id === 'string' && deletedIdsSet.add(id));
+      } catch {}
+      if (deletedRes.status === 'fulfilled' && Array.isArray(deletedRes.value)) {
+        deletedRes.value.forEach((id: any) => typeof id === 'string' && deletedIdsSet.add(id));
+      }
 
       const mergedMap = new Map<string, ChapterQuestion>();
       for (const q of dbData) {
@@ -117,7 +123,7 @@ export default function ChapterQuestions({ chapterId, userId: initialUserId, use
       }
 
       const activeQuestions = Array.from(mergedMap.values())
-        .filter((q: ChapterQuestion) => !deletedIds.includes(q.id) && q.question !== '[DELETED]')
+        .filter((q: ChapterQuestion) => !deletedIdsSet.has(q.id) && q.question !== '[DELETED]')
         .sort((a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime());
 
       setQuestions(activeQuestions);
