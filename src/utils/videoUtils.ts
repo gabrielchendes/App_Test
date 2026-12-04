@@ -143,8 +143,23 @@ export function isCloudflareR2Url(url: string): boolean {
   );
 }
 
+export function isHlsPlaylistUrl(url: string): boolean {
+  if (!url) return false;
+  const lower = url.toLowerCase();
+  return lower.includes('.m3u8') || lower.includes('/manifest');
+}
+
+export function shouldProxyHlsUrl(url: string): boolean {
+  if (!url) return false;
+  const lower = url.toLowerCase();
+  if (!isHlsPlaylistUrl(lower)) return false;
+  if (isCloudflareStreamUrl(lower)) return false;
+  return lower.includes('smugmug.com');
+}
+
 export function getVideoProxyUrl(directUrl: string): string {
   if (!directUrl) return '';
+  if (directUrl.startsWith('/api/v1/video-proxy')) return directUrl;
   return `/api/v1/video-proxy?url=${encodeURIComponent(directUrl)}`;
 }
 

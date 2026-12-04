@@ -23,6 +23,8 @@ import {
   isSafariBrowser,
   isCloudflareR2Url,
   isDirectVideoUrl,
+  isHlsPlaylistUrl,
+  shouldProxyHlsUrl,
   getVideoProxyUrl
 } from '../utils/videoUtils';
 
@@ -148,6 +150,8 @@ export default function CustomDirectVideoPlayer({
   const qualityNotificationTimerRef = useRef<NodeJS.Timeout | null>(null);
   const [useIframeFallback, setUseIframeFallback] = useState(false);
   const [hasTriedProxyFallback, setHasTriedProxyFallback] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
+  const forceProxyNextRunRef = useRef(false);
   const [playbackError, setPlaybackError] = useState<string | null>(null);
   const [autoplayMutedNotice, setAutoplayMutedNotice] = useState(false);
   const [currentMediaUrl, setCurrentMediaUrl] = useState<string>('');
@@ -197,9 +201,15 @@ export default function CustomDirectVideoPlayer({
 
   // Initialize media source: HLS for Cloudflare Stream & .m3u8, or native HTML5 for direct video
   useEffect(() => {
+    let isCancelled = false;
     setUseIframeFallback(false);
     setPlaybackError(null);
     setAutoplayMutedNotice(false);
+    setHasTriedProxyFallback(false);
+    setHlsLevels([]);
+    setActiveHeight(null);
+    setNativeResolution(null);
+    setSelectedQuality('auto');
     setIsLoading(true);
     const video = videoRef.current;
     if (!video) return;
@@ -213,19 +223,26 @@ export default function CustomDirectVideoPlayer({
     const hlsUrl = getCloudflareHlsUrl(cleanedUrl);
     const isR2 = isCloudflareR2Url(cleanedUrl);
     const isSafari = isSafariBrowser();
+    const isHls = isHlsPlaylistUrl(cleanedUrl) || (hlsUrl ? isHlsPlaylistUrl(hlsUrl) : false);
 
-    // Critical: In Safari / iOS WebKit, Cloudflare R2 bucket URLs fail due to lack of CORS headers,
-    // missing 206 Partial Content byte ranges, or application/octet-stream content types.
-    // If the browser is Safari (or iOS) and the URL is hosted on Cloudflare R2 or is a direct MP4,
-    // route it through the streaming proxy immediately to ensure 100% smooth playback without delay!
+    // Route through streaming proxy immediately for:
+    // 1. Cloudflare R2 / Safari direct MP4 (fixes Range 206 & octet-stream in WebKit)
+    // 2. External HLS playlists known to block Origin/CORS (e.g. SmugMug 403)
     let initialUrl = hlsUrl || cleanedUrl;
-    if (!hlsUrl && (isR2 || (isSafari && isDirectVideoUrl(cleanedUrl)))) {
+    let startedWithProxy = false;
+    const shouldForceProxy = forceProxyNextRunRef.current;
+    forceProxyNextRunRef.current = false;
+    if (shouldForceProxy || shouldProxyHlsUrl(initialUrl)) {
+      initialUrl = getVideoProxyUrl(initialUrl);
+      startedWithProxy = true;
+      setHasTriedProxyFallback(true);
+    } else if (!hlsUrl && (isR2 || (isSafari && isDirectVideoUrl(cleanedUrl)))) {
       initialUrl = getVideoProxyUrl(cleanedUrl);
+      startedWithProxy = true;
       setHasTriedProxyFallback(true);
     }
     const effectiveUrl = initialUrl;
     setCurrentMediaUrl(effectiveUrl);
-    const isHls = effectiveUrl.includes('.m3u8') || effectiveUrl.includes('/manifest');
 
     // If it's explicitly an iframe URL already
     if (!hlsUrl && (cleanedUrl.includes('/iframe') || cleanedUrl.includes('iframe.videodelivery.net'))) {
@@ -234,11 +251,8 @@ export default function CustomDirectVideoPlayer({
       return;
     }
 
-    let networkRetries = 0;
-    let mediaRetries = 0;
-
     const playWithAutoplayPolicy = () => {
-      if (!autoPlay) {
+      if (!autoPlay || isCancelled) {
         setIsLoading(false);
         return;
       }
@@ -246,10 +260,12 @@ export default function CustomDirectVideoPlayer({
       if (playPromise !== undefined) {
         playPromise
           .then(() => {
+            if (isCancelled) return;
             setIsPlaying(true);
             setIsLoading(false);
           })
           .catch((err) => {
+            if (isCancelled) return;
             console.log('[Player] Autoplay prevented by browser:', err?.name, err?.message);
             // In Safari and iOS WebKit, unmuted autoplay without prior interaction is rejected (NotAllowedError).
             // Gracefully fall back to muted autoplay with an un-mute prompt so playback starts immediately:
@@ -259,11 +275,13 @@ export default function CustomDirectVideoPlayer({
               setIsMuted(true);
               video.play()
                 .then(() => {
+                  if (isCancelled) return;
                   setIsPlaying(true);
                   setIsLoading(false);
                   setAutoplayMutedNotice(true);
                 })
                 .catch(() => {
+                  if (isCancelled) return;
                   setIsPlaying(false);
                   setIsLoading(false);
                 });
@@ -277,9 +295,9 @@ export default function CustomDirectVideoPlayer({
 
     // Safari stall watchdog: if a direct video stays in readyState 0 for 2.5s without firing error
     let stallWatchdog: ReturnType<typeof setTimeout> | null = null;
-    if (!isHls && !useIframeFallback) {
+    if (!isHls && !startedWithProxy && !useIframeFallback) {
       stallWatchdog = setTimeout(() => {
-        if (video && video.readyState === 0 && !hasTriedProxyFallback) {
+        if (!isCancelled && video && video.readyState === 0) {
           console.warn('[Player] Video stalled on direct URL in Safari/WebKit. Switching to streaming proxy...');
           setHasTriedProxyFallback(true);
           const proxyUrl = getVideoProxyUrl(cleanedUrl);
@@ -291,7 +309,16 @@ export default function CustomDirectVideoPlayer({
       }, 2500);
     }
 
-    if (isHls && Hls.isSupported()) {
+    const attachHlsInstance = (targetUrl: string, usingProxy: boolean) => {
+      if (isCancelled) return;
+      if (hlsRef.current) {
+        hlsRef.current.destroy();
+        hlsRef.current = null;
+      }
+
+      let networkRetries = 0;
+      let mediaRetries = 0;
+
       const hls = new Hls({
         enableWorker: true,
         lowLatencyMode: false,
@@ -302,11 +329,13 @@ export default function CustomDirectVideoPlayer({
       });
       hlsRef.current = hls;
 
-      hls.loadSource(effectiveUrl);
+      hls.loadSource(targetUrl);
       hls.attachMedia(video);
 
       hls.on(Hls.Events.MANIFEST_PARSED, (_event, data) => {
+        if (isCancelled) return;
         setIsLoading(false);
+        setPlaybackError(null);
         if (data.levels && data.levels.length > 0) {
           const parsed = data.levels.map((lvl, index) => {
             const h = lvl.height || (lvl as any).attrs?.RESOLUTION?.height || 0;
@@ -343,57 +372,77 @@ export default function CustomDirectVideoPlayer({
 
       hls.on(Hls.Events.ERROR, (_event, data) => {
         console.warn('[Player] HLS event error:', data.type, data.details, data.response?.code);
-        if (data.fatal) {
-          switch (data.type) {
-            case Hls.ErrorTypes.NETWORK_ERROR: {
-              networkRetries++;
-              const statusCode = data.response?.code || 0;
-              const isBlocked = statusCode === 401 || statusCode === 403 || statusCode === 0;
+        if (!data.fatal || isCancelled) return;
 
-              // If origin blocked (CORS / Cloudflare Stream token / Vercel domain restriction):
-              if ((isBlocked || networkRetries > 1) && (isCloudflareStreamUrl(cleanedUrl) || getCloudflareStreamEmbedUrl(cleanedUrl))) {
-                console.warn('[Player] HLS stream blocked by origin/CORS or private token. Activating Cloudflare iframe player fallback...');
-                setUseIframeFallback(true);
-                setIsLoading(false);
-                setIsBuffering(false);
-              } else if (networkRetries <= 2) {
-                console.warn('[Player] Retrying HLS stream load...');
-                hls.startLoad();
-              } else {
-                setIsLoading(false);
-                setIsBuffering(false);
-              }
-              break;
+        switch (data.type) {
+          case Hls.ErrorTypes.NETWORK_ERROR: {
+            networkRetries++;
+            const statusCode = data.response?.code || 0;
+            const isBlocked = statusCode === 401 || statusCode === 403 || statusCode === 0;
+
+            // 1. Cloudflare Stream -> iframe fallback
+            if ((isBlocked || networkRetries > 1) && (isCloudflareStreamUrl(cleanedUrl) || getCloudflareStreamEmbedUrl(cleanedUrl))) {
+              console.warn('[Player] HLS stream blocked by origin/CORS or private token. Activating Cloudflare iframe player fallback...');
+              setUseIframeFallback(true);
+              setIsLoading(false);
+              setIsBuffering(false);
+              return;
             }
-            case Hls.ErrorTypes.MEDIA_ERROR: {
-              mediaRetries++;
-              if (mediaRetries <= 2) {
-                hls.recoverMediaError();
-              } else if (isCloudflareStreamUrl(cleanedUrl) || getCloudflareStreamEmbedUrl(cleanedUrl)) {
-                setUseIframeFallback(true);
-                setIsLoading(false);
-                setIsBuffering(false);
-              } else {
-                setIsLoading(false);
-                setIsBuffering(false);
-              }
-              break;
+
+            // 2. External .m3u8 (e.g. SmugMug / CORS-restricted hosts) -> switch to HLS proxy
+            if (!usingProxy && isBlocked) {
+              console.warn('[Player] Direct HLS stream blocked by CORS/Origin. Switching to HLS proxy...');
+              const proxiedHlsUrl = getVideoProxyUrl(hlsUrl || cleanedUrl);
+              setHasTriedProxyFallback(true);
+              setCurrentMediaUrl(proxiedHlsUrl);
+              attachHlsInstance(proxiedHlsUrl, true);
+              return;
             }
-            default: {
-              console.warn('[Player] Fatal HLS error:', data);
-              if (isCloudflareStreamUrl(cleanedUrl) || getCloudflareStreamEmbedUrl(cleanedUrl)) {
-                setUseIframeFallback(true);
-                setIsLoading(false);
-                setIsBuffering(false);
-              } else {
-                setIsLoading(false);
-                setIsBuffering(false);
-              }
-              break;
+
+            if (networkRetries <= 2) {
+              console.warn('[Player] Retrying HLS stream load...');
+              hls.startLoad();
+            } else {
+              setIsLoading(false);
+              setIsBuffering(false);
+              setPlaybackError('Não foi possível carregar este vídeo HLS. Toque para tentar novamente.');
             }
+            break;
+          }
+          case Hls.ErrorTypes.MEDIA_ERROR: {
+            mediaRetries++;
+            if (mediaRetries <= 2) {
+              hls.recoverMediaError();
+            } else if (isCloudflareStreamUrl(cleanedUrl) || getCloudflareStreamEmbedUrl(cleanedUrl)) {
+              setUseIframeFallback(true);
+              setIsLoading(false);
+              setIsBuffering(false);
+            } else {
+              setIsLoading(false);
+              setIsBuffering(false);
+              setPlaybackError('Erro de mídia ao reproduzir este vídeo. Toque para tentar novamente.');
+            }
+            break;
+          }
+          default: {
+            console.warn('[Player] Fatal HLS error:', data);
+            if (isCloudflareStreamUrl(cleanedUrl) || getCloudflareStreamEmbedUrl(cleanedUrl)) {
+              setUseIframeFallback(true);
+              setIsLoading(false);
+              setIsBuffering(false);
+            } else {
+              setIsLoading(false);
+              setIsBuffering(false);
+              setPlaybackError('Não foi possível carregar este vídeo. Toque para tentar novamente.');
+            }
+            break;
           }
         }
       });
+    };
+
+    if (isHls && Hls.isSupported()) {
+      attachHlsInstance(effectiveUrl, startedWithProxy);
     } else if (isHls && video.canPlayType('application/vnd.apple.mpegurl')) {
       // Native Apple Safari HLS playback
       setIsLoading(true);
@@ -409,6 +458,7 @@ export default function CustomDirectVideoPlayer({
     }
 
     return () => {
+      isCancelled = true;
       if (stallWatchdog) {
         clearTimeout(stallWatchdog);
       }
@@ -417,7 +467,7 @@ export default function CustomDirectVideoPlayer({
         hlsRef.current = null;
       }
     };
-  }, [url, autoPlay]);
+  }, [url, autoPlay, retryNonce]);
 
   // Initialize and attach video events
   useEffect(() => {
@@ -470,6 +520,7 @@ export default function CustomDirectVideoPlayer({
     };
 
     const handleStalled = () => {
+      if (hlsRef.current) return;
       // In Safari WebKit, direct R2 or unbuffered video stalls without firing error when Range 206 fails
       if (video.readyState === 0 && !hasTriedProxyFallback) {
         console.warn('[Player] Stalled event on direct video. Activating Safari streaming proxy...');
@@ -483,6 +534,7 @@ export default function CustomDirectVideoPlayer({
     };
 
     const handleVideoError = () => {
+      if (hlsRef.current) return;
       const errCode = video.error?.code;
       const errMsg = video.error?.message;
       console.warn('[Player] Video element error:', errCode, errMsg);
@@ -626,10 +678,21 @@ export default function CustomDirectVideoPlayer({
   const retryPlayback = (forceProxy: boolean = true) => {
     setPlaybackError(null);
     setIsLoading(true);
+    const cleaned = cleanVideoUrl(url);
+    const hlsCandidate = getCloudflareHlsUrl(cleaned);
+    const isHls = isHlsPlaylistUrl(cleaned) || (hlsCandidate ? isHlsPlaylistUrl(hlsCandidate) : false);
+
+    if (isHls && Hls.isSupported()) {
+      forceProxyNextRunRef.current = forceProxy || !hasTriedProxyFallback;
+      setHasTriedProxyFallback(true);
+      setRetryNonce(n => n + 1);
+      return;
+    }
+
     const video = videoRef.current;
     if (!video) return;
-    const cleaned = cleanVideoUrl(url);
-    const targetUrl = forceProxy || !hasTriedProxyFallback ? getVideoProxyUrl(cleaned) : cleaned;
+    const sourceToUse = hlsCandidate || cleaned;
+    const targetUrl = forceProxy || !hasTriedProxyFallback ? getVideoProxyUrl(sourceToUse) : sourceToUse;
     setHasTriedProxyFallback(true);
     setCurrentMediaUrl(targetUrl);
     video.src = targetUrl;
